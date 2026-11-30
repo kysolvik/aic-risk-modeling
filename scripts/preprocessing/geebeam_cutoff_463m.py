@@ -2,7 +2,7 @@
 
 The forecast for TARGET_YEAR is issued Oct 31 of TARGET_YEAR-1. Every input is cut
 at its own source's cutoff from aic_risk_modeling.preprocess.cutoff (set from
-scripts/preprocessing/audit_source_latency.py), and the SAME cuts are applied when
+scripts/preprocessing/check_source_lag.py), and the SAME cuts are applied when
 exporting training years, so the model trains on exactly the information it gets at
 issue time. Labels (`*_0` bands) are the full calendar TARGET_YEAR.
 
@@ -212,7 +212,7 @@ era5_land_im = prep_era5_land_monthly()
 
 
 # ----------------------------------------------------------------------------- CHIRPS CWD
-# Monthly assets maintained by hand (Macedo); the audit confirms they reach the cutoff
+# Monthly assets maintained by hand (Macedo); the lag check confirms they reach the cutoff
 CHIRPS_AMZ = 'projects/mmacedo-reservoirid/assets/chirps_amazon_cwd'
 CHIRPS_CRD = 'projects/mmacedo-reservoirid/assets/chirps_cerrado_cwd'
 
