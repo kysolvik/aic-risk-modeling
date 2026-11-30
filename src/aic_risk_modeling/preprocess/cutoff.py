@@ -2,8 +2,8 @@
 
 The forecast for target year Y is issued on ISSUE_MONTH/ISSUE_DAY of Y-1 and may only
 use data published by then. Each source's cutoff below is the last month (or year)
-that was already available at an audit run before the issue date
-(scripts/preprocessing/audit_source_latency.py), so it is safe at issue time.
+that was already available at a lag check before the issue date
+(scripts/preprocessing/check_source_lag.py), so it is safe at issue time.
 
 The SAME table is applied to every training year, so the model is trained on exactly
 the information it will have when forecasting. Change a value only together with a
@@ -16,7 +16,7 @@ import calendar
 import datetime
 
 ISSUE_MONTH, ISSUE_DAY = 10, 31
-AUDIT_FILE = 'out/latency_audit_2026-10-05.json'
+LAG_CHECK_FILE = 'out/latency_audit_2026-10-05.json'
 
 # Monthly / sub-monthly sources: last month of Y-1 that is published by the issue date.
 # None = not yet determined (using it raises).
@@ -31,7 +31,7 @@ LAST_MONTH = {
     'vnp64a1': 7,         # Jul on 10/5
     # Active-fire DOY archives (one earliest-DOY image per year, rasterized from FIRMS by
     # preprocess_fire_detections.py). Through 2026-06-30 on 10/5; refreshed from FIRMS
-    # (NRT for the latest months) before every issue -- confirm with the audit
+    # (NRT for the latest months) before every issue -- confirm with the lag check
     'viirs_snpp': 9,
     'viirs_noaa20': 9,
     'mod14': 9,
@@ -67,7 +67,7 @@ def issue_date(target_year):
 def last_month(source):
     month = LAST_MONTH[source]
     if month is None:
-        raise ValueError(f'{source}: cutoff not set yet -- run audit_source_latency.py '
+        raise ValueError(f'{source}: cutoff not set yet -- run check_source_lag.py '
                          f'and fill LAST_MONTH in {__name__}')
     return month
 
