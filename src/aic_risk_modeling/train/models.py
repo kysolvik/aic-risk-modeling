@@ -8,7 +8,8 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-PATCH_SIZE = 128
+PATCH_SIZE = 128  # Default spatial size that non-image branches are broadcast to
+                  # (override per branch with model_kwargs {"patch_size": N})
 
 
 
@@ -153,9 +154,10 @@ class CoordFourierForFusion(nn.Module):
     """Per-tile coordinates -> random Fourier features + MLP, broadcast over the tile."""
 
     def __init__(self, input_shape, input_name=None, num_freqs=16, sigma=1.0,
-                 out_channels=16):
+                 out_channels=16, patch_size=PATCH_SIZE):
         super().__init__()
         self.input_name = input_name
+        self.patch_size = patch_size
         in_features = input_shape[-1]
         self.register_buffer("freq_proj",
                              torch.randn(in_features, num_freqs) * sigma)
@@ -172,7 +174,7 @@ class CoordFourierForFusion(nn.Module):
         feats = torch.cat([x, proj.sin(), proj.cos()], dim=-1)
         h = self.net(feats)
         h = h.reshape(h.shape[0], 1, 1, self.out_channels)
-        return h.expand(-1, PATCH_SIZE, PATCH_SIZE, -1)
+        return h.expand(-1, self.patch_size, self.patch_size, -1)
 
 
 class ConvLSTMModel(nn.Module):
@@ -405,8 +407,8 @@ def get_unet(input_shape, input_name=None, base_filters=64):
     return UNet(input_shape, input_name, base_filters=base_filters)
 
 
-def get_coord_fourier(input_shape, input_name=None):
-    return CoordFourierForFusion(input_shape, input_name)
+def get_coord_fourier(input_shape, input_name=None, patch_size=PATCH_SIZE):
+    return CoordFourierForFusion(input_shape, input_name, patch_size=patch_size)
 
 
 def get_pixel_mlp(input_shape, input_name=None, hidden=(128, 64), out_channels=32,
@@ -424,7 +426,6 @@ def get_convlstm(input_shape, input_name=None, for_fusion=True):
 
 def get_convlstm_bottleneck(input_shape, input_name=None, for_fusion=True):
     return ConvLSTMBottleneck(input_shape, input_name, for_fusion=for_fusion)
-
 
 
 def get_identity(input_shape, input_name=None):

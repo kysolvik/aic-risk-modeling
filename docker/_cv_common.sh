@@ -10,7 +10,7 @@ REGION="${REGION:-us-east1}"
 PROJECT="${PROJECT:-macedo-lab-general-9051}"
 DATA_VERSION="${DATA_VERSION:-v3_patched}"
 GS="gs://aic-amazon"
-PROTOCOL="out/cv/protocol.csv"
+PROTOCOL="${PROTOCOL:-out/cv/protocol.csv}"
 # Output CRS + pixel size: md_x/md_y are MODIS sinusoidal metres (463.3m), north-up.
 PROFILE_TEMPLATE=/app/assets/example_v3.tif
 

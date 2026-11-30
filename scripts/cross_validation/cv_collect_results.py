@@ -215,17 +215,18 @@ REF_COLS = ("clim_pr_auc", "clim_pr_auc_9x9", "clim_E", "clim_logbias", "clim_br
 SKILL_COLS = ("pr_auc_skill", "pr_auc_skill_9x9", "pr_auc_skill_persist")
 
 
-def reference_scores(labels, bounds, train, year, clim):
+def reference_scores(labels, bounds, train, year, clim, persist_year=None):
     """No-skill references (climatology, persistence) on the model's chips -> (columns, per-chip E).
 
-    Persistence uses label_{year-1}, legitimate at the January issue date."""
+    Persistence uses label_{year-1} (legitimate at the January issue date) unless persist_year is set."""
+    persist_year = year - 1 if persist_year is None else persist_year
     n = labels.shape[0]
     lab = labels.reshape(-1)
     a = float(labels.sum())
     out, chip = {k: float("nan") for k in REF_COLS}, {}
     refs = {"clim": lambda k: clim.chips(train, bounds, kernel=k)}
-    if os.path.exists(os.path.join(clim.label_dir, f"label_{year - 1}.tif")):
-        refs["persist"] = lambda k: clim.persistence(year - 1, bounds, kernel=k)
+    if os.path.exists(os.path.join(clim.label_dir, f"label_{persist_year}.tif")):
+        refs["persist"] = lambda k: clim.persistence(persist_year, bounds, kernel=k)
     for name, get in refs.items():
         r = get(CLIM_KERNEL_PIXELWISE)
         e_chip = r.reshape(n, -1).sum(axis=1).astype(np.float64)
@@ -246,7 +247,7 @@ def add_skills(out):
     out["pr_auc_skill_persist"] = pr_auc_skill(out["pr_auc"], out["persist_pr_auc"])
 
 
-def score_protocol_year(row, year, base_row, clim, fetch=False):
+def score_protocol_year(row, year, base_row, clim, fetch=False, persist_year=None):
     pred_dir = os.path.join(REPO, row["predict_root"], str(year))
     keys, bounds, scores, labels = load_year_chips(pred_dir)
     n, hw = scores.shape[0], scores.shape[1] * scores.shape[2]
@@ -281,7 +282,7 @@ def score_protocol_year(row, year, base_row, clim, fetch=False):
     # References: pixel-wise climatology is the selection axis; 9x9 and persistence reported.
     out.update({k: float("nan") for k in REF_COLS})
     if clim is not None and row["stage"] in ("folds", "final"):
-        ref, ref_chip = reference_scores(labels, bounds, train, year, clim)
+        ref, ref_chip = reference_scores(labels, bounds, train, year, clim, persist_year)
         out.update(ref)
         chip.update(ref_chip)
     add_skills(out)

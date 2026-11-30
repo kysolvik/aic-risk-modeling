@@ -1,5 +1,7 @@
 """Add a `year_terms` block to a Shapley driver spec by splitting gamma into its SOI and prev-burn parts.
 
+A single-index gamma (no prev-burn term, e.g. nino4_cut) goes wholly to --soi_driver.
+
 Usage: make_year_terms_spec.py --gamma G.json --spec S.json --out OUT.json"""
 
 import argparse
@@ -20,12 +22,27 @@ def main():
     ap.add_argument("--spec", required=True, help="driver spec to extend")
     ap.add_argument("--out", required=True)
     ap.add_argument("--panel", default=PANEL, help="target panel the gamma was fit on")
-    ap.add_argument("--soi_driver", default="climate_weather")
+    ap.add_argument("--soi_driver", default="climate_weather", help="owner of the climate-index part")
     ap.add_argument("--prev_driver", default="fire_history")
     a = ap.parse_args()
 
     g = json.load(open(a.gamma))
     fit = g["fit"]
+    spec = json.load(open(a.spec))
+    if len(g.get("terms", [])) == 1 and not fit.get("prev_burn"):
+        if a.soi_driver not in spec["drivers"]:
+            raise SystemExit(f"driver {a.soi_driver!r} not in {a.spec}")
+        spec["year_terms"] = {a.soi_driver: {y: float(v) for y, v in g["per_year_offset"].items()}}
+        spec["year_terms_source"] = {
+            "gamma": os.path.basename(a.gamma),
+            "split": f"{a.soi_driver} <- whole offset ({g['terms'][0]}, centred on "
+                     f"{g['centering']['center_years'][0]}-{g['centering']['center_years'][-1]})"}
+        with open(a.out, "w") as f:
+            json.dump(spec, f, indent=2)
+        off = spec["year_terms"][a.soi_driver]
+        print(f"[year_terms] wrote {a.out}: {len(off)} years, all to {a.soi_driver}; e.g. "
+              + ", ".join(f"{y} {off[y]:+.3f}" for y in ("2024", "2025", "2026", "2027") if y in off))
+        return
     if fit.get("panel_kind") != "target" or fit.get("terms_used") != "soi+prev":
         raise SystemExit(f"expected a target-panel soi+prev gamma, got {fit}")
     d = fyo.load_target_panel(a.panel, target=fit["target"], space=fit["space"],
@@ -52,7 +69,6 @@ def main():
     if set(soi_terms) != set(off):
         raise SystemExit(f"panel lacks gamma years {sorted(set(off) - set(soi_terms))}")
 
-    spec = json.load(open(a.spec))
     for name in (a.soi_driver, a.prev_driver):
         if name not in spec["drivers"]:
             raise SystemExit(f"driver {name!r} not in {a.spec}")
