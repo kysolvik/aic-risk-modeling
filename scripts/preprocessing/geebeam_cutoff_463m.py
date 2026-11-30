@@ -44,6 +44,8 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--target_year', type=int, required=True)
 parser.add_argument('--random_seed', type=int, required=False, default=54)
 parser.add_argument('--predict_only', action='store_true')
+parser.add_argument('--skip_chirps_cwd', action='store_true',
+                    help='write CHIRPS CWD bands as zeros (assets not current); only for models without them')
 # Beam args are leftover after parsing known args
 args, other_args = parser.parse_known_args()
 
@@ -248,6 +250,17 @@ chirps_annual = [pair[0] for pair in chirps_annual_pairs]
 chirps_annual_amz = [pair[1] for pair in chirps_annual_pairs]
 chirps_monthly, chirps_monthly_amz = prep_chirps_monthly()
 
+if args.skip_chirps_cwd:
+    # Same band names as a full export, so the schema matches the training years
+    chirps_annual = [ee.Image.constant(0).toFloat().rename(f'chirps_cwd_{y - TARGET_YEAR}')
+                     for y in range(TARGET_YEAR - N_ANNUAL, TARGET_YEAR)]
+    chirps_annual_amz = [ee.Image.constant(0).toFloat().rename(f'chirps_cwd_amz_{y - TARGET_YEAR}')
+                         for y in range(TARGET_YEAR - N_ANNUAL, TARGET_YEAR)]
+    chirps_monthly = ee.Image.constant([0] * N_MONTHS).toFloat().rename(
+        ['chirps_cwd_monthly_' + t for t in MONTH_NAMES])
+    chirps_monthly_amz = ee.Image.constant([0] * N_MONTHS).toFloat().rename(
+        ['chirps_cwd_amz_monthly_' + t for t in MONTH_NAMES])
+
 
 # ----------------------------------------------------------------------------- other annual
 # Nightlights: slots -2, -1 = the two newest usable years
@@ -300,6 +313,8 @@ md_dict['year'] = TARGET_YEAR
 if __name__ == '__main__':
     logging.getLogger().setLevel(logging.INFO)
     print_cutoffs()
+    if args.skip_chirps_cwd:
+        print('  CHIRPS CWD bands are ZEROS (--skip_chirps_cwd)')
     geebeam.grid_and_run_pipeline(
         image_list=im_list,
         project=EE_PROJECT_ID,
