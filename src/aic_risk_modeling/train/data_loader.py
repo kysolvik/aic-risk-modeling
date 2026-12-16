@@ -12,7 +12,7 @@ from tensorflow_metadata.proto.v0 import schema_pb2
 from google.protobuf import text_format
 from google.protobuf.json_format import MessageToDict
 
-from aic_risk_modeling.train import transforms
+from aic_risk_modeling.train import region_mask, transforms
 
 logger = logging.getLogger(__name__)
 
@@ -216,6 +216,7 @@ def _to_tuple_transform(
     example: Dict,
     input_feature_config: dict,
     output_feature_config: dict,
+    label_mask_key: Optional[str] = None,
 ):
     inputs = {}
     for feat_group in input_feature_config.keys():
@@ -225,16 +226,22 @@ def _to_tuple_transform(
         )
     outputs = _combine_output_bands(
         _single_feature_group_prep(example, output_feature_config))
+    if label_mask_key is not None:
+        outputs = region_mask.apply_to_labels(outputs, example[label_mask_key])
     return inputs, outputs
 
 def select_bands_transform(
     dataset: tf.data.Dataset,
     input_feature_config: dict,
     output_feature_config: dict,
+    label_mask_key: Optional[str] = None,
 ) -> tf.data.Dataset:
-    """Map feature dicts to (inputs_dict, label) using the input/output feature configs."""
+    """Map feature dicts to (inputs_dict, label) using the input/output feature configs.
+
+    label_mask_key: feature holding a region mask; labels outside it become region_mask.IGNORE."""
     def select_fn(example):
-        return _to_tuple_transform(example, input_feature_config, output_feature_config)
+        return _to_tuple_transform(example, input_feature_config, output_feature_config,
+                                   label_mask_key=label_mask_key)
 
     return dataset.map(select_fn, num_parallel_calls=tf.data.AUTOTUNE)
 

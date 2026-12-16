@@ -16,7 +16,7 @@ import torch
 from google.cloud import storage
 from urllib.parse import urlparse
 
-from aic_risk_modeling.train import data_loader, models, losses, data_norm
+from aic_risk_modeling.train import data_loader, models, losses, data_norm, region_mask
 from aic_risk_modeling.train.metrics import SegmentationMetrics
 
 # TensorFlow is only used for data loading; keep it off the GPU.
@@ -276,7 +276,9 @@ def run(config):
     # Fail before any data loads if the config can't be monitored.
     has_val, checkpoint_metric, early_stopping_metric = _monitoring(config)
 
-    loss_function = losses.get_loss(config['loss_function'], pos_weight=pos_weight)
+    region_path = config.get('region_mask')
+    loss_function = losses.get_loss(config['loss_function'], pos_weight=pos_weight,
+                                    ignore_negative=bool(region_path))
 
     training_ds = data_loader.build_merged_dataset(
         data_dirs=config['data_dirs'],
@@ -293,6 +295,20 @@ def run(config):
         seed=seed,
     ) if has_val else None
 
+    label_mask_key = None
+    if region_path:
+        # Raw md_x/md_y are needed, so this precedes normalization.
+        side = int(config['output_features']['shape'][0])
+        add_mask = region_mask.make_region_mask_fn(region_path, side)
+        training_ds = region_mask.drop_outside(
+            training_ds.map(add_mask, num_parallel_calls=tf.data.AUTOTUNE), config['batch_size'])
+        if has_val:
+            validation_ds = region_mask.drop_outside(
+                validation_ds.map(add_mask, num_parallel_calls=tf.data.AUTOTUNE),
+                config['batch_size'])
+        label_mask_key = region_mask.MASK_KEY
+        print(f"Region mask {region_path}: labels outside it are ignored", flush=True)
+
     # Explicit stats file if given, else the first data dir's stats.pbtxt.
     stats_path = config.get(
         'stats_path', _gcs_join(config['data_dirs'][0], 'stats.pbtxt'))
@@ -308,12 +324,14 @@ def run(config):
         training_ds,
         input_feature_config=config['input_features'],
         output_feature_config=config['output_features'],
+        label_mask_key=label_mask_key,
     )
     if has_val:
         validation_ds = data_loader.select_bands_transform(
             validation_ds,
             input_feature_config=config['input_features'],
             output_feature_config=config['output_features'],
+            label_mask_key=label_mask_key,
         )
     # Must be the last validation op so the cache holds fully processed batches.
     if has_val and config.get('val_cache_dir'):
@@ -340,8 +358,10 @@ def run(config):
     scheduler = _cosine_warmup_schedule(optimizer, warmup_steps, decay_steps)
     scaler = torch.amp.GradScaler(enabled=device.type == 'cuda')
 
-    train_metrics = SegmentationMetrics(pos_weight=pos_weight)
-    val_metrics = SegmentationMetrics(pos_weight=pos_weight)
+    train_metrics = SegmentationMetrics(pos_weight=pos_weight,
+                                        ignore_negative=bool(region_path))
+    val_metrics = SegmentationMetrics(pos_weight=pos_weight,
+                                      ignore_negative=bool(region_path))
 
     checkpoint_tracker = _BestTracker(checkpoint_metric)
     early_stop_tracker = _BestTracker(early_stopping_metric)

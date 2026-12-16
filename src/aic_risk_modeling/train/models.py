@@ -462,3 +462,14 @@ def decoder_factored(branch_models, **kwargs):
     """Factored model (factored.py); kwargs from config['decoder_config']."""
     from .factored import FactoredFireModel
     return FactoredFireModel(branch_models, **kwargs)
+
+
+def get_unet_lite(input_shape, input_name=None, base_filters=16):
+    from .mtsvit import UNetLite
+    return UNetLite(input_shape, input_name, base_filters=base_filters)
+
+
+def decoder_mtsvit(branch_models, **kwargs):
+    """MTSViT (mtsvit.py); kwargs from config['decoder_config']."""
+    from .mtsvit import MTSViTFusion
+    return MTSViTFusion(branch_models, **kwargs)
