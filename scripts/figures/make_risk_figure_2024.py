@@ -2,7 +2,7 @@
 
 Defaults: yeargain final_all on 2024 with the frozen Platt calibrator; everything is on one
 scale, expected burned pixels per chip.
-Usage: make_risk_figure_2024.py [--layout 3panel|2x2] [--from_csv CSV]"""
+Usage: make_risk_figure_2024.py [--layout 3panel|2x2|2panel|2panel_v] [--from_csv CSV]"""
 
 import argparse
 import os
@@ -225,6 +225,8 @@ def build_figure(df, picks, cap, map_arr, map_extent, vmax, gdf, pos_weight, out
             bbox=dict(boxstyle="circle,pad=0.15", facecolor=c, edgecolor="white", lw=0.8))
     ax_map.set_xticks([])
     ax_map.set_yticks([])
+    ax_map.set_xlabel("")
+    ax_map.set_ylabel("")
     ax_map.set_aspect("equal")
     ax_map.set_anchor("S")
     minx, miny, maxx, maxy = gdf.total_bounds
@@ -369,6 +371,8 @@ def build_figure_3panel(df, picks, cap, map_arr, map_extent, vmax, gdf, pos_weig
             bbox=dict(boxstyle="circle,pad=0.15", facecolor=c, edgecolor="white", lw=0.8))
     ax_map.set_xticks([])
     ax_map.set_yticks([])
+    ax_map.set_xlabel("")
+    ax_map.set_ylabel("")
     ax_map.set_aspect("equal")
     ax_map.set_anchor("C")
     minx, miny, maxx, maxy = gdf.total_bounds
@@ -456,6 +460,312 @@ def build_figure_3panel(df, picks, cap, map_arr, map_extent, vmax, gdf, pos_weig
     plt.close(fig)
 
 
+PIXEL_KM2 = 0.463312716528 ** 2
+
+
+def tile_diff_raster(df, map_arr, map_extent, col="exp_factored"):
+    """Per-tile predicted - actual burned area (km²) painted on the map grid; NaN outside the basin."""
+    from rasterio.features import rasterize
+    from rasterio.transform import from_bounds as tr_from_bounds
+    from shapely.geometry import box
+
+    h, w = map_arr.shape
+    left, right, bottom, top = map_extent
+    diff = (df[col] - df["actual"]).to_numpy() * PIXEL_KM2
+    shapes = [(box(r.left, r.bottom, r.right, r.top), float(d))
+              for r, d in zip(df.itertuples(), diff)]
+    arr = rasterize(shapes, out_shape=(h, w), transform=tr_from_bounds(left, bottom, right, top, w, h),
+                    fill=np.nan, dtype="float64")
+    return np.where(np.isnan(map_arr), np.nan, arr)
+
+
+def diff_formatter(dlim):
+    from matplotlib.ticker import FuncFormatter
+    return FuncFormatter(lambda v, _: (
+        f"≥{v:.0f}" if np.isclose(v, dlim) else f"≤{v:.0f}" if np.isclose(v, -dlim)
+        else f"{v:+.0f}" if v else "0").replace("-", "−"))
+
+
+def hcolorbar(fig, im, rect, label, diff_lim=None, risk_vmax=None, scale=1.0):
+    """Talk: large horizontal colorbar (between map and scatter). diff_lim: ± km² diff scale with
+    Under-/Over-predicted at its ends; else a risk scale 0..risk_vmax. scale: text size factor."""
+    cax = fig.add_axes(rect)
+    cb = fig.colorbar(im, cax=cax, orientation="horizontal")
+    cb.outline.set_visible(False)
+    cb.ax.tick_params(labelsize=16 * scale, colors=INK_PRIMARY, length=0, pad=5)
+    cb.set_label(label, fontsize=18 * scale, color=INK_PRIMARY, labelpad=8)
+    if diff_lim is not None:
+        cb.formatter = diff_formatter(diff_lim)
+        poster = scale > 1.2    # fewer ticks; end labels rise from the bar's base, clear of ticks
+        cb.set_ticks(np.linspace(-diff_lim, diff_lim, 3 if poster else 5))
+        for x, ha, txt in [(-0.02, "right", "Under-\npredicted"), (1.02, "left", "Over-\npredicted")]:
+            cax.text(x, 0.0 if poster else 0.5, txt, transform=cax.transAxes, ha=ha,
+                     va="bottom" if poster else "center", fontsize=16 * scale,
+                     color=INK_PRIMARY, linespacing=1.0)
+    else:
+        from matplotlib.ticker import FuncFormatter
+        cb.formatter = FuncFormatter(lambda v, _: f"≥{v * 100:.0f}" if np.isclose(v, risk_vmax)
+                                     else f"{v * 100:.0f}")
+        cb.set_ticks(np.linspace(0, risk_vmax, 6))
+    return cb
+
+
+def build_figure_2panel(df, picks, cap, map_arr, map_extent, vmax, gdf, out_png, stacked=False,
+                        show_picks=True, map_mode="risk", diff_vmax=None, map_label=None,
+                        hcbar=False, text_scale=1.0):
+    """Talk layout: map | scatter, no frame/letters/chips; picked tiles as big dots on both.
+    stacked: map on top, scatter below; picked tiles drawn on the map as their true-size boxes
+    (square markers in the scatter to match). map_mode "diff": per-tile predicted - actual map.
+    hcbar (stacked only): taller figure, large horizontal colorbar between map and scatter, and
+    bigger scatter text. text_scale (hcbar only): extra text factor (poster), long labels wrapped."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Rectangle
+    from matplotlib.ticker import FuncFormatter
+
+    if hcbar and not stacked:
+        raise ValueError("hcbar needs the stacked (2panel_v) layout")
+    if text_scale != 1.0 and not hcbar:
+        raise ValueError("text_scale needs the hcbar layout")
+    big = (1.3 if hcbar else 1.0) * text_scale    # scatter text scale
+    wrap = "\n" if text_scale > 1.2 else " "    # long labels on two lines at poster size
+    if text_scale > 1.2:
+        fig = plt.figure(figsize=(10.0, 16.5), facecolor=SURFACE)
+        ax_map = fig.add_axes([0.075, 0.585, 0.85, 0.41])
+        cax = None
+        cbar_rect = [0.27, 0.545, 0.46, 0.02]
+        ax_b = fig.add_axes([0.22, 0.10, 0.74, 0.34])
+    elif hcbar:
+        fig = plt.figure(figsize=(10.0, 16.5), facecolor=SURFACE)
+        ax_map = fig.add_axes([0.075, 0.553, 0.85, 0.442])
+        cax = None
+        cbar_rect = [0.25, 0.505, 0.50, 0.02]
+        ax_b = fig.add_axes([0.16, 0.055, 0.80, 0.37])
+    elif stacked:
+        fig = plt.figure(figsize=(10.0, 14.0), facecolor=SURFACE)
+        ax_map = fig.add_axes([0.02, 0.50, 0.80, 0.49])
+        cax = fig.add_axes([0.84, 0.58, 0.022, 0.33])
+        ax_b = fig.add_axes([0.14, 0.05, 0.78, 0.43])
+    else:
+        fig = plt.figure(figsize=(14.0, 6.4), facecolor=SURFACE)
+        ax_map = fig.add_axes([0.01, 0.06, 0.44, 0.90])
+        cax = fig.add_axes([0.455, 0.20, 0.014, 0.62])
+        ax_b = fig.add_axes([0.60, 0.13, 0.37, 0.82])
+    marker = "s" if stacked else "o"
+
+    if map_mode == "diff":
+        diff = tile_diff_raster(df, map_arr, map_extent)
+        dlim = diff_vmax or float(np.nanpercentile(np.abs(diff), 95))
+        ax_map.set_facecolor(SURFACE)
+        im = ax_map.imshow(diff, extent=map_extent, origin="upper",
+                           cmap=LinearSegmentedColormap.from_list(
+                               "diff", [ERROR_CMAP[0], ERROR_NEUTRAL, ERROR_CMAP[2]]),
+                           vmin=-dlim, vmax=dlim, interpolation="nearest")
+    else:
+        ax_map.set_facecolor("#f2f1ee")
+        im = ax_map.imshow(map_arr, extent=map_extent, origin="upper", cmap=RISK_CMAP,
+                           vmin=0, vmax=vmax, interpolation="nearest")
+    gdf.boundary.plot(ax=ax_map, color=INK_SECONDARY, linewidth=0.8, zorder=3)
+    if map_label:
+        ax_map.text(0.02, 0.98, map_label, transform=ax_map.transAxes, ha="left", va="top",
+                    fontsize=26 * min(text_scale, 1.25), fontweight="bold", color=INK_PRIMARY,
+                    zorder=8)
+    for key in CHIP_ORDER if show_picks else []:
+        r = picks[key]
+        if stacked:   # true tile extent; black halo under the coloured edge for contrast
+            xy, w, h = (r["left"], r["bottom"]), r["right"] - r["left"], r["top"] - r["bottom"]
+            ax_map.add_patch(Rectangle(xy, w, h, fill=False, edgecolor="black", linewidth=4.2,
+                                       zorder=6))
+            ax_map.add_patch(Rectangle(xy, w, h, fill=False, edgecolor=CHIP_COLORS[key],
+                                       linewidth=2.4, zorder=7))
+        else:
+            ax_map.scatter([(r["left"] + r["right"]) / 2], [(r["bottom"] + r["top"]) / 2], s=420,
+                           facecolor=CHIP_COLORS[key], edgecolor="black", linewidth=2.0, zorder=6)
+    ax_map.set_xticks([])
+    ax_map.set_yticks([])
+    ax_map.set_xlabel("")
+    ax_map.set_ylabel("")
+    for sp in ax_map.spines.values():
+        sp.set_visible(False)
+    ax_map.set_aspect("equal")
+    minx, miny, maxx, maxy = gdf.total_bounds
+    ax_map.set_xlim(minx, maxx)
+    ax_map.set_ylim(miny, maxy)
+    if hcbar:
+        if map_mode == "diff":
+            hcolorbar(fig, im, cbar_rect,
+                      f"Predicted − Actual Fire-Affected Area{wrap}per Tile (km²)",
+                      diff_lim=dlim, scale=text_scale)
+            print(f"[figure] diff map: colour limit ±{dlim:.0f} km²")
+        else:
+            hcolorbar(fig, im, cbar_rect, "Predicted Fire Probability (%)", risk_vmax=vmax,
+                      scale=text_scale)
+    else:
+        cb = fig.colorbar(im, cax=cax)
+        cb.outline.set_visible(False)
+        cb.ax.tick_params(labelsize=12.5, colors=INK_SECONDARY, length=0)
+    if not hcbar and map_mode == "diff":
+        cb.set_label("Predicted − Actual Fire-Affected Area per Tile (km²)", fontsize=14,
+                     color=INK_SECONDARY)
+        cb.formatter = FuncFormatter(lambda v, _: (
+            f"≥{v:.0f}" if np.isclose(v, dlim) else f"≤{v:.0f}" if np.isclose(v, -dlim)
+            else f"{v:+.0f}" if v else "0").replace("-", "−"))
+        cb.set_ticks(np.linspace(-dlim, dlim, 5))
+        for y, va, txt in [(1.02, "bottom", "Over-\npredicted"), (-0.02, "top", "Under-\npredicted")]:
+            cax.text(0.5, y, txt, transform=cax.transAxes, ha="center", va=va, fontsize=12.5,
+                     color=INK_SECONDARY, linespacing=1.0)
+        print(f"[figure] diff map: colour limit ±{dlim:.0f} km²")
+    elif not hcbar:
+        cb.set_label("Predicted Fire Probability (%)", fontsize=14, color=INK_SECONDARY)
+        cb.formatter = FuncFormatter(lambda v, _: f"≥{v * 100:.0f}" if np.isclose(v, vmax)
+                                     else f"{v * 100:.0f}")
+        cb.set_ticks(np.linspace(0, vmax, 6))
+
+    hi = cap * 1.05 * PIXEL_KM2
+    style_axes(ax_b)
+    x, y = df["exp_factored"].values, df["actual"].values
+    s = fit_stats(x, y)
+    ax_b.plot([0, hi], [0, hi], "--", color=ONE_TO_ONE, linewidth=1.6, zorder=2)
+    ax_b.scatter(x * PIXEL_KM2, y * PIXEL_KM2, s=14, color=POINT, alpha=0.25, linewidths=0, zorder=3)
+    for key in CHIP_ORDER if show_picks else []:
+        r = picks[key]
+        ax_b.scatter([float(r["exp_factored"]) * PIXEL_KM2], [float(r["actual"]) * PIXEL_KM2],
+                     s=420, marker=marker, facecolor=CHIP_COLORS[key], edgecolor="black",
+                     linewidth=2.0, zorder=6)
+    ax_b.text(0.96, 0.05, f"R² = {s['r2']:.2f}", transform=ax_b.transAxes,
+              fontsize=16 * big, color=INK_SECONDARY, va="bottom", ha="right")
+    ax_b.set_xlim(0, hi)
+    ax_b.set_ylim(0, hi)
+    ax_b.set_aspect("equal")
+    ax_b.tick_params(colors=INK_SECONDARY, labelsize=12.5 * big, length=0)
+    ax_b.set_xlabel(f"Predicted Fire-Affected Area{wrap}per Tile (km²)", fontsize=14.5 * big,
+                    color=INK_SECONDARY)
+    ax_b.set_ylabel(f"Actual Fire-Affected Area{wrap}per Tile (km²)", fontsize=14.5 * big,
+                    color=INK_SECONDARY)
+    if big > 1:    # bigger tick labels would collide at 200 km² spacing
+        from matplotlib.ticker import MultipleLocator
+        ax_b.xaxis.set_major_locator(MultipleLocator(400 if big < 1.5 else 500))
+        ax_b.yaxis.set_major_locator(MultipleLocator(400 if big < 1.5 else 500))
+    if show_picks:
+        ax_b.legend(handles=[Line2D([], [], marker=marker, linestyle="", markersize=13,
+                                    markerfacecolor=CHIP_COLORS[k], markeredgecolor="black",
+                                    markeredgewidth=1.6, label=CHIP_LABELS[k]) for k in CHIP_ORDER],
+                    loc="lower right", bbox_to_anchor=(1.0, 0.12), frameon=True, facecolor=SURFACE,
+                    edgecolor="none", framealpha=0.95, fontsize=13.5 * big, labelcolor=INK_SECONDARY,
+                    handletextpad=0.3)
+    print(f"[figure] 2panel: R² {s['r2']:.3f}, axis max {hi:.0f} km²")
+    save_figure(fig, out_png, "figure")
+    plt.close(fig)
+
+
+BASELINE_POINT = "#6f6d68"
+
+
+def r2_one_to_one(x, y):
+    """R² of y against the 1:1 line (level misses count, unlike an OLS fit)."""
+    return 1.0 - float(((x - y) ** 2).sum()) / float(((y - y.mean()) ** 2).sum())
+
+
+def build_figure_compare(df, cap, map_arr, map_extent, gdf, out_png, diff_vmax=None, label=None,
+                         hcbar=False):
+    """Talk layout: burn-frequency | model predicted - actual maps (shared scale) over one scatter.
+    hcbar: taller figure, large horizontal colorbar between maps and scatter, bigger scatter text."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import FuncFormatter
+
+    models = [("exp_clim", "Burn Frequency (2013–2023)"), ("exp_factored", "Factored Fusion")]
+    diffs = [tile_diff_raster(df, map_arr, map_extent, col) for col, _ in models]
+    dlim = diff_vmax or float(np.nanpercentile(np.abs(diffs[1]), 95))
+    cmap = LinearSegmentedColormap.from_list("diff", [ERROR_CMAP[0], ERROR_NEUTRAL, ERROR_CMAP[2]])
+
+    big = 1.3 if hcbar else 1.0    # scatter text scale
+    fig = plt.figure(figsize=(16.0, 16.0 if hcbar else 14.0), facecolor=SURFACE)
+    minx, miny, maxx, maxy = gdf.total_bounds
+    for i, ((_, title), diff) in enumerate(zip(models, diffs)):
+        ax = fig.add_axes([0.02 + i * 0.49, 0.565, 0.47, 0.375] if hcbar
+                          else [0.01 + i * 0.445, 0.53, 0.43, 0.40])
+        ax.set_facecolor(SURFACE)
+        im = ax.imshow(diff, extent=map_extent, origin="upper", cmap=cmap, vmin=-dlim, vmax=dlim,
+                       interpolation="nearest")
+        gdf.boundary.plot(ax=ax, color=INK_SECONDARY, linewidth=0.8, zorder=3)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_xlabel("")
+        ax.set_ylabel("")
+        for sp in ax.spines.values():
+            sp.set_visible(False)
+        ax.set_aspect("equal")
+        ax.set_xlim(minx, maxx)
+        ax.set_ylim(miny, maxy)
+        ax.set_title(title, fontsize=17 * big, color=INK_PRIMARY, pad=8)
+    if hcbar:
+        hcolorbar(fig, im, [0.30, 0.515, 0.40, 0.018],
+                  "Predicted − Actual Fire-Affected Area per Tile (km²)", diff_lim=dlim)
+    if label:
+        fig.text(0.015, 0.985, label, ha="left", va="top", fontsize=26, fontweight="bold",
+                 color=INK_PRIMARY)
+    if hcbar:
+        return _compare_scatter(fig, df, cap, models, out_png, big, [0.30, 0.05, 0.44, 0.40])
+    cax = fig.add_axes([0.905, 0.585, 0.013, 0.29])
+    cb = fig.colorbar(im, cax=cax)
+    cb.outline.set_visible(False)
+    cb.ax.tick_params(labelsize=12.5, colors=INK_SECONDARY, length=0)
+    cb.set_label("Predicted − Actual Fire-Affected Area per Tile (km²)", fontsize=13.5, color=INK_SECONDARY)
+    cb.formatter = FuncFormatter(lambda v, _: (
+        f"≥{v:.0f}" if np.isclose(v, dlim) else f"≤{v:.0f}" if np.isclose(v, -dlim)
+        else f"{v:+.0f}" if v else "0").replace("-", "−"))
+    cb.set_ticks(np.linspace(-dlim, dlim, 5))
+    for y, va, txt in [(1.02, "bottom", "Over-\npredicted"), (-0.02, "top", "Under-\npredicted")]:
+        cax.text(0.5, y, txt, transform=cax.transAxes, ha="center", va=va, fontsize=12.5,
+                 color=INK_SECONDARY, linespacing=1.0)
+    if label:
+        fig.text(0.015, 0.985, label, ha="left", va="top", fontsize=26, fontweight="bold",
+                 color=INK_PRIMARY)
+    _compare_scatter(fig, df, cap, models, out_png, big, [0.32, 0.05, 0.40, 0.42])
+
+
+def _compare_scatter(fig, df, cap, models, out_png, big, rect):
+    """Two-series per-tile scatter of build_figure_compare; saves and closes the figure."""
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    hi = cap * 1.05 * PIXEL_KM2
+    ax_b = fig.add_axes(rect)
+    style_axes(ax_b)
+    ax_b.plot([0, hi], [0, hi], "--", color=ONE_TO_ONE, linewidth=1.6, zorder=2)
+    y = df["actual"].values
+    handles = []
+    for (col, title), color, z in [(models[0], BASELINE_POINT, 3), (models[1], POINT, 4)]:
+        x = df[col].values
+        r2 = r2_one_to_one(x, y)
+        ax_b.scatter(x * PIXEL_KM2, y * PIXEL_KM2, s=14, color=color, alpha=0.25, linewidths=0,
+                     zorder=z)
+        handles.append(Line2D([], [], marker="o", linestyle="", markersize=9 * big, color=color,
+                              label=f"{title.split(' (')[0]}  (R² = {r2:.2f})"))
+        print(f"[figure] compare: {title} 1:1 R² {r2:.3f}, total pred/actual {x.sum() / y.sum():.2f}")
+    ax_b.set_xlim(0, hi)
+    ax_b.set_ylim(0, hi)
+    ax_b.set_aspect("equal")
+    ax_b.tick_params(colors=INK_SECONDARY, labelsize=12.5 * big, length=0)
+    ax_b.set_xlabel("Predicted Fire-Affected Area per Tile (km²)", fontsize=14.5 * big, color=INK_SECONDARY)
+    ax_b.set_ylabel("Actual Fire-Affected Area per Tile (km²)", fontsize=14.5 * big, color=INK_SECONDARY)
+    if big > 1:    # bigger tick labels would collide at 200 km² spacing
+        from matplotlib.ticker import MultipleLocator
+        ax_b.xaxis.set_major_locator(MultipleLocator(400))
+        ax_b.yaxis.set_major_locator(MultipleLocator(400))
+    ax_b.legend(handles=handles[::-1], loc="lower right", frameon=True, facecolor=SURFACE,
+                edgecolor="none", framealpha=0.95, fontsize=13.5 * big, labelcolor=INK_SECONDARY,
+                handletextpad=0.3)
+    save_figure(fig, out_png, "figure")
+    plt.close(fig)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -486,11 +796,26 @@ def main():
     ap.add_argument("--out_png", default=None, help="default out/figures/fig_tiles_<year>.png")
     ap.add_argument("--from_csv", default=None,
                     help="reuse a saved per-chip table (layout iteration)")
-    ap.add_argument("--layout", choices=["3panel", "2x2"], default="3panel")
+    ap.add_argument("--layout", choices=["3panel", "2x2", "2panel", "2panel_v", "compare"],
+                    default="3panel",
+                    help="2panel = talk version (map | scatter, big tile markers); "
+                         "2panel_v = map over scatter, picked tiles as boxes")
     ap.add_argument("--error-mode", choices=["raw", "normalized"], default="normalized",
                     help="error: expected - actual, or / (expected + actual)")
     ap.add_argument("--resid-activity-min", type=float, default=75.0,
                     help="panel B: expected+actual below this is drawn neutral")
+    ap.add_argument("--map-mode", choices=["risk", "diff"], default="risk",
+                    help="2panel*: map = risk, or per-tile predicted - actual")
+    ap.add_argument("--diff-vmax", type=float, default=None,
+                    help="diff map colour limit (km²); default 95th pct")
+    ap.add_argument("--map-label", default=None, help="2panel*: text in the map's top-left")
+    ap.add_argument("--no-picks", action="store_true",
+                    help="2panel*: no highlighted example tiles")
+    ap.add_argument("--text-scale", type=float, default=1.0,
+                    help="2panel_v --hcbar: extra text size factor (poster: 1.5, labels wrapped)")
+    ap.add_argument("--hcbar", action="store_true",
+                    help="2panel_v/compare: large horizontal colorbar between map(s) and scatter, "
+                         "taller figure, bigger scatter text")
     args = ap.parse_args()
     args.chip_dir = args.chip_dir or os.path.join(args.pred_root, str(args.year), "chips")
     args.map = args.map or os.path.join(args.pred_root, str(args.year), "preds_out.tif")
@@ -545,7 +870,16 @@ def main():
         vmax = args.map_vmax
     print(f"[figure] map + chip colour max={vmax:.3f}", flush=True)
 
-    if args.layout == "3panel":
+    if args.layout == "compare":
+        build_figure_compare(df, cap, map_arr, extent, gdf, args.out_png, args.diff_vmax,
+                             args.map_label, hcbar=args.hcbar)
+    elif args.layout in ("2panel", "2panel_v"):
+        build_figure_2panel(df, picks, cap, map_arr, extent, vmax, gdf, args.out_png,
+                            stacked=args.layout == "2panel_v", show_picks=not args.no_picks,
+                            map_mode=args.map_mode, diff_vmax=args.diff_vmax,
+                            map_label=args.map_label, hcbar=args.hcbar,
+                            text_scale=args.text_scale)
+    elif args.layout == "3panel":
         build_figure_3panel(df, picks, cap, map_arr, extent, vmax, gdf,
                             args.pos_weight, args.out_png,
                             level=args.level_factor, cal=cal)

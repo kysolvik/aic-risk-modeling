@@ -15,13 +15,18 @@ import numpy as np
 from aic_risk_modeling.eval.calibration import load_calibrator, to_prob
 from aic_risk_modeling.eval.chips import basin_mask
 from style import (BIOME_SHP, CALIBRATOR, INK_PRIMARY, INK_SECONDARY, LABEL_DIR, OUTSIDE, SHP,
-                   SURFACE, TI_COLOR, TI_SHP, save_figure, style_axes)
+                   SURFACE, TI_COLOR, TI_SHP, save_figure, style_axes, talk_png,
+                   talk_scale)
 
 PRED = "out/operational/preds/factored_v5cut_nocwd_yeargain/{year}/preds_out.tif"
 ACTUAL_COLOR = "#0072b2"
 FORECAST_COLOR = "#d55e00"
 REGION_NAMES = {"Amazônia": "Brazilian Amazon", "": "Amazon Basin"}
 ERRORS = ["out/operational/ti_errors_lead2.csv", "out/operational/ti_errors_lead1.csv"]
+FOREST_DIR = "out/forest_mapbiomas_463m"    # export_mapbiomas_forest_463m.py: forest_<year>.tif
+FOREST_LAST = 2023    # last MapBiomas collection 6 year; later years reuse it, as the model inputs do
+STRATUM_NAMES = {"forest": "Forest", "non_forest": "Non-Forest"}
+DPI = 300             # PNG resolution; --dpi overrides
 
 
 def rasterize_shp(path, crs, transform, shape, field=None, value=None):
@@ -45,6 +50,14 @@ def read_grid(path, tr, shape):
         if s.transform != tr or s.shape != shape:
             raise ValueError(f"{path} is not on the prediction grid")
         return s.read(1)
+
+
+def forest_masks(year, tr, shape, forest_dir=FOREST_DIR, cutoff=50):
+    """(forest, non_forest) for fire year `year`: the previous year's MapBiomas forest percent
+    (FOREST_LAST after 2023) >= / < cutoff; pixels outside MapBiomas coverage are in neither."""
+    f = read_grid(os.path.join(forest_dir, f"forest_{min(year - 1, FOREST_LAST)}.tif"), tr, shape)
+    valid = f != 255
+    return valid & (f >= cutoff), valid & (f < cutoff)
 
 
 def expected_km2(path, m, tr, shape, pos_weight, cal, px_km2):
@@ -111,7 +124,7 @@ def plot_bars(rows, year, ref_year, out_png):
     ax.tick_params(axis="y", colors=INK_SECONDARY, labelsize=9.5, length=0)
     ax.set_ylabel("Fire-Affected Area (Thousand km²)", fontsize=10.5, color=INK_SECONDARY)
     ax.legend(loc="upper left", frameon=False, fontsize=9.5, labelcolor=INK_SECONDARY)
-    save_figure(fig, out_png, "ti_bar_fig", tight=True)
+    save_figure(fig, out_png, "ti_bar_fig", tight=True, dpi=DPI)
     plt.close(fig)
 
 
@@ -173,11 +186,11 @@ def plot_timeline(series, ylabel, out_png, fmt="{:.0f}", interval_label=None):
                                    elinewidth=1.3, capsize=4, capthick=1.3, label=interval_label))
     ax.legend(handles=handles, loc="upper left", frameon=False, fontsize=9.5,
               labelcolor=INK_SECONDARY)
-    save_figure(fig, out_png, "ti_bar_fig", tight=True)
+    save_figure(fig, out_png, "ti_bar_fig", tight=True, dpi=DPI)
     plt.close(fig)
 
 
-def plot_pred_vs_actual(actual, pred, iv, forecast_years, ylabel, out_png, interval_label):
+def plot_pred_vs_actual(actual, pred, iv, forecast_years, ylabel, out_png, interval_label, talk=False):
     """Actual and predicted lines (same axis), interval ribbon on the predictions, issue years shaded."""
     import matplotlib
     matplotlib.use("Agg")
@@ -215,7 +228,12 @@ def plot_pred_vs_actual(actual, pred, iv, forecast_years, ylabel, out_png, inter
     order = [l.index(n) for n in ("Actual", "Predicted", interval_label)]
     ax.legend([h[i] for i in order], [l[i] for i in order], loc="upper left", facecolor=SURFACE,
               edgecolor="none", framealpha=1, fontsize=9.5, labelcolor=INK_SECONDARY).set_zorder(8)
-    save_figure(fig, out_png, "ti_bar_fig", tight=True)
+    if talk:
+        ax.set_xticks(years[::2])
+        ax.set_xticklabels([str(y) for y in years[::2]], fontsize=9.5, color=INK_SECONDARY)
+        talk_scale(fig, lines=1.4)
+        out_png = talk_png(out_png)
+    save_figure(fig, out_png, "ti_bar_fig", tight=True, dpi=DPI)
     plt.close(fig)
 
 
@@ -226,6 +244,7 @@ def years_arg(s):
 
 
 def main():
+    global DPI
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--year", type=int, default=2027)
@@ -247,8 +266,18 @@ def main():
                     help="2 = cut_Y on Y; 1 = cut_Y+1 on Y where it exists, else lead 2")
     ap.add_argument("--backtest_total", action="store_true",
                     help="--backtest: the whole region instead of inside TIs")
+    ap.add_argument("--forest_stratum", default=None, choices=("forest", "non_forest"),
+                    help="--backtest: this stratum of the whole region (previous-year MapBiomas "
+                         "forest, per year) instead of inside TIs; --errors from "
+                         "ti_forecast_errors.py --split forest")
+    ap.add_argument("--forest_dir", default=FOREST_DIR)
     ap.add_argument("--backtest_years", type=years_arg, default=None,
                     help="default 2019-2025 at lead 2, 2018-2025 at lead 1")
+    ap.add_argument("--interval_cap", type=float, default=None, metavar="RATIO",
+                    help="--backtest: cap the forecast years' upper bound at RATIO x the mean of "
+                         "--actual_years (as make_forecast_figure.py --interval_cap)")
+    ap.add_argument("--talk", action="store_true", help="--backtest: presentation version -> *_talk.png")
+    ap.add_argument("--dpi", type=int, default=DPI, help="PNG resolution")
     ap.add_argument("--ti_color", default=TI_COLOR, help="--timeline: TI series color")
     ap.add_argument("--errors", nargs="+", default=ERRORS,
                     help="ti_forecast_errors.py CSVs; per year the first file holding it wins")
@@ -263,9 +292,12 @@ def main():
     ap.add_argument("--ti_shp", default=TI_SHP)
     ap.add_argument("--biome_shp", default=BIOME_SHP)
     ap.add_argument("--biome", default="Amazônia", help="IBGE 'Bioma' value; '' = whole RAISG basin")
+    ap.add_argument("--region_name", default=None,
+                    help="region name in axis labels (default from --biome, e.g. 'Amazon Basin')")
     ap.add_argument("--out_png", default=None, help="default out/figures/fig_ti_bars_<year>.png "
                     "or fig_ti_timeline_<first>_<last>[_total].png")
     a = ap.parse_args()
+    DPI = a.dpi
 
     import rasterio as rio
     pred_path = a.pred or PRED.format(year=a.year)
@@ -290,7 +322,14 @@ def main():
             if not a.interval or a.total or a.share:
                 ap.error("--backtest needs --interval, without --total or --share")
             m = region if a.backtest_total else region & inside
-            actual = {y: actual_km2(a.label_dir, y, m, tr, shape, px_km2) / 1e3 for y in a.actual_years}
+            mask_of = lambda y: m    # noqa: E731
+            if a.forest_stratum:
+                if a.backtest_total:
+                    ap.error("--forest_stratum and --backtest_total are exclusive")
+                i = ("forest", "non_forest").index(a.forest_stratum)
+                mask_of = lambda y: region & forest_masks(y, tr, shape, a.forest_dir)[i]  # noqa: E731
+            actual = {y: actual_km2(a.label_dir, y, mask_of(y), tr, shape, px_km2) / 1e3
+                      for y in a.actual_years}
             root = f"out/operational/cv/preds/{a.backtest}"
             lead1 = a.backtest_lead == 1
             paths = {}
@@ -299,23 +338,34 @@ def main():
                 paths[y] = p if lead1 and os.path.exists(p) else f"{root}/cut_{y}/{y}/preds_out.tif"
                 print(f"[ti_bar_fig]   {y} from {paths[y]}")
             paths |= {y: PRED.format(year=y) for y in a.forecast_years}
-            pred = {y: expected_km2(p, m, tr, shape, a.pos_weight, cal, px_km2) / 1e3
+            pred = {y: expected_km2(p, mask_of(y), tr, shape, a.pos_weight, cal, px_km2) / 1e3
                     for y, p in paths.items()}
-            lo, hi = interval_factors(a.errors, "total" if a.backtest_total else "inside", a.interval,
+            lo, hi = interval_factors(a.errors, a.forest_stratum or
+                                      ("total" if a.backtest_total else "inside"), a.interval,
                                       a.interval_method)
             iv = {y: (v * lo, v * hi) for y, v in pred.items()}
+            if a.interval_cap:
+                cap = a.interval_cap * np.mean(list(actual.values()))
+                iv |= {y: (iv[y][0], min(iv[y][1], cap)) for y in a.forecast_years}
+                print(f"[ti_bar_fig] forecast upper bounds capped at {cap:.1f}k "
+                      f"({a.interval_cap} x {min(actual)}-{max(actual)} mean)")
             for y, v in sorted(pred.items()):
                 print(f"[ti_bar_fig]   {y} predicted {v:.1f}k ({iv[y][0]:.1f}–{iv[y][1]:.1f}k), "
                       f"actual {actual[y]:.1f}k" if y in actual else
                       f"[ti_bar_fig]   {y} predicted {v:.1f}k ({iv[y][0]:.1f}–{iv[y][1]:.1f}k)")
-            plot_pred_vs_actual(actual, pred, iv, a.forecast_years,
-                                (f"Fire-Affected Area in the\n{REGION_NAMES.get(a.biome, a.biome)} (Thousand km²)"
-                                 if a.backtest_total else
-                                 "Fire-Affected Area in Indigenous\nTerritories (Thousand km²)"),
-                                a.out_png or f"out/figures/fig_{'total' if a.backtest_total else 'ti'}_pred_vs_actual"
+            rname = a.region_name or REGION_NAMES.get(a.biome, a.biome)
+            ylabel = (f"Fire-Affected Area in the\n{rname} (Thousand km²)"
+                      if a.backtest_total else
+                      "Fire-Affected Area in Indigenous\nTerritories (Thousand km²)")
+            if a.forest_stratum:
+                ylabel = (f"Fire-Affected {STRATUM_NAMES[a.forest_stratum]} Area in the\n"
+                          f"{rname} (Thousand km²)")
+            kind = a.forest_stratum or ("total" if a.backtest_total else "ti")
+            plot_pred_vs_actual(actual, pred, iv, a.forecast_years, ylabel,
+                                a.out_png or f"out/figures/fig_{kind}_pred_vs_actual"
                                              f"{'_lead1' if lead1 else ''}"
                                              f"_{min(actual)}_{max(pred)}.png",
-                                f"{a.interval:.0%} Prediction Interval")
+                                f"{a.interval:.0%} Prediction Interval", talk=a.talk)
             return
         region_name = REGION_NAMES.get(a.biome, a.biome)
         masks = [("Indigenous Territories", a.ti_color, region & inside)]

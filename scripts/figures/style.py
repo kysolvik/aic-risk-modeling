@@ -29,12 +29,64 @@ def style_axes(ax, grid_axis="both"):
         ax.spines[spine].set_color(GRID)
 
 
-def save_figure(fig, out_png, tag, tight=False):
-    """Write `out_png` at 300 dpi plus a matching .pdf."""
+def talk_scale(fig, font=1.35, lines=1.5):
+    """Presentation pass on a finished figure: scale every text, line width and marker size
+    (explicit fontsize= values included, which rcParams can't reach). Re-check layout after."""
+    import numpy as np
+    from matplotlib.collections import Collection, LineCollection
+    from matplotlib.lines import Line2D
+    from matplotlib.text import Text
+    for t in fig.findobj(Text):
+        t.set_fontsize(t.get_fontsize() * font)
+    for ln in fig.findobj(Line2D):
+        ln.set_linewidth(ln.get_linewidth() * lines)
+        ln.set_markersize(ln.get_markersize() * lines)
+        ln.set_markeredgewidth(ln.get_markeredgewidth() * lines)
+    for c in fig.findobj(Collection):
+        if isinstance(c, LineCollection):
+            c.set_linewidths(np.asarray(c.get_linewidths()) * lines)
+            continue
+        sizes = c.get_sizes() if hasattr(c, "get_sizes") else []
+        if len(sizes):
+            c.set_sizes(sizes * lines ** 2)
+
+
+def talk_ink(fig):
+    """Talk pass: every grey or faded text (labels, ticks, legends, notes) becomes INK_PRIMARY.
+    Coloured text (e.g. orange/blue year labels) and white text are left alone."""
+    from matplotlib.colors import to_rgba
+    from matplotlib.text import Text
+
+    def grey(c):
+        r, g, b, a = to_rgba(c)
+        return max(r, g, b) - min(r, g, b) < 0.06 and max(r, g, b) < 0.9
+
+    for ax in fig.axes:    # future ticks too (tick labels are rebuilt at draw time)
+        for axis in (ax.xaxis, ax.yaxis):
+            labels = axis.get_ticklabels()
+            if not labels or grey(labels[0].get_color()):
+                axis.set_tick_params(labelcolor=INK_PRIMARY)
+    for t in fig.findobj(Text):
+        if grey(t.get_color()):
+            t.set_color(INK_PRIMARY)
+            t.set_alpha(None)
+
+
+def talk_png(out_png):
+    """`fig.png` -> `fig_talk.png` (the paper figure stays untouched)."""
+    stem, ext = os.path.splitext(out_png)
+    return f"{stem}_talk{ext}"
+
+
+def save_figure(fig, out_png, tag, tight=False, dpi=300):
+    """Write `out_png` at `dpi` (default 300) plus a matching .pdf. Talk figures (`*_talk.png`) get
+    talk_ink first, so their text is black whichever script drew them."""
+    if os.path.splitext(os.path.basename(out_png))[0].endswith("_talk"):
+        talk_ink(fig)
     kw = {"facecolor": SURFACE}
     if tight:
         kw["bbox_inches"] = "tight"
     os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
-    fig.savefig(out_png, dpi=300, **kw)
+    fig.savefig(out_png, dpi=dpi, **kw)
     fig.savefig(os.path.splitext(out_png)[0] + ".pdf", **kw)
     print(f"[{tag}] wrote {out_png} (+ .pdf)")

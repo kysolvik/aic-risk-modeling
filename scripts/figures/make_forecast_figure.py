@@ -15,11 +15,14 @@ import numpy as np
 from aic_risk_modeling.eval.calibration import deflate, load_calibrator, to_prob
 from aic_risk_modeling.eval.chips import basin_mask, block_nanmean, chip_pairs
 from style import (BIOME_SHP, CALIBRATOR, DIFF_CMAP, GRID, INK_PRIMARY, INK_SECONDARY, LABEL_DIR,
-                   OUTSIDE, RISK_CMAP, SHP, SURFACE, TI_COLOR, TI_SHP, save_figure)
+                   OUTSIDE, RISK_CMAP, SHP, SURFACE, TI_COLOR, TI_SHP, save_figure, talk_png,
+                   talk_scale)
 
 PRED_ROOT = "out/cv/preds/factored_v3p_union4_monthlyattn_wide_yeargain/final_all"
+DPI = 300             # PNG resolution; --dpi overrides
 BLOCK_MAP = 8
 BLOCK_DIFF = 16    # ~7.4 km: smooths the k/13 steps of a 13-year pixel climatology
+MASKED_COLOR = "#cfcdc6"    # --forest_only: in-region pixels masked out (non-forest)
 
 
 def area_label(km2):
@@ -119,22 +122,48 @@ def load(pred_path, label_dir, clim_years, ref_years, shp, pos_weight, level, ca
     return pred, clim, refs, tr, gdf
 
 
+def mask_blocks(blocks, masked, b):
+    """NaN the b x b blocks where most of the region's pixels are masked out (`masked` =
+    (region, label, keep)); block means otherwise come from the kept pixels only."""
+    if masked is None:
+        return blocks
+    region, _, keep = masked
+    share = block_nanmean(np.where(region, keep, np.nan).astype(np.float32), b)
+    return np.where(share >= 0.5, blocks, np.nan)
+
+
+def draw_masked(ax, masked, tr, b, label):
+    """Grey under the data layer wherever the region has pixels (data NaN there = masked out);
+    returns a legend handle."""
+    from matplotlib.colors import ListedColormap
+    from matplotlib.patches import Patch
+    under = block_nanmean(np.where(masked, 1.0, np.nan).astype(np.float32), b)
+    h, w = under.shape
+    ax.imshow(under, extent=[tr.c, tr.c + w * b * tr.a, tr.f + h * b * tr.e, tr.f], origin="upper",
+              cmap=ListedColormap([MASKED_COLOR]), vmin=0, vmax=2, interpolation="nearest",
+              zorder=1.9)
+    return Patch(facecolor=MASKED_COLOR, edgecolor="none", label=label)
+
+
 def plot(pred, comparisons, tr, gdf, out_png, year, risk_vmax=None, diff_vmax=None,
          annotate=False, absolutes=(), titles=None, footer=None, ti=None, ti_legend=None,
-         interval=None):
-    """Panel A = forecast; one difference panel per (label, reference map, basin note); one
+         interval=None, talk=False, countries=None, masked=None):
+    """countries: GeoDataFrame of country polygons (gdf's CRS), drawn as thin outlines.
+    Panel A = forecast; one difference panel per (label, reference map, basin note); one
     panel per (colorbar label, map) on panel A's scale. `titles` replace the panel letters;
     `footer` goes in small bold italic text in panel A's bottom-right corner; `ti` = TI outlines,
     `ti_legend` = their legend placement kwargs (default upper left); `interval` = (lo, hi)
-    multipliers on panel A's total."""
+    multipliers on panel A's total; `masked` = (region mask, legend label): grey where the
+    region's data are NaN (e.g. non-forest)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
 
-    risk = block_nanmean(pred, BLOCK_MAP) * 100
+    risk = mask_blocks(block_nanmean(pred, BLOCK_MAP) * 100, masked, BLOCK_MAP)
     pred_d = block_nanmean(pred, BLOCK_DIFF)
-    diffs = [(pred_d - block_nanmean(ref, BLOCK_DIFF)) * 100 for _, ref, _ in comparisons]
+    diffs = [mask_blocks((pred_d - block_nanmean(ref, BLOCK_DIFF)) * 100, masked, BLOCK_DIFF)
+             for _, ref, _ in comparisons]
 
     def extent(arr, b):
         h, w = arr.shape
@@ -158,7 +187,7 @@ def plot(pred, comparisons, tr, gdf, out_png, year, risk_vmax=None, diff_vmax=No
                                        cmap=RISK_CMAP, vmin=0, vmax=vmax,
                                        interpolation="nearest", zorder=2),
                f"Predicted Fire Probability, {year} (%)", "max",
-               pred_note if annotate and absolutes else None)]
+               pred_note if annotate and (absolutes or talk) else None)]
     dmax = diff_vmax if diff_vmax is not None else float(np.nanpercentile(np.abs(diffs[0]), 98))
     cmap = LinearSegmentedColormap.from_list("diff", DIFF_CMAP)
     for ax, diff, (label, _, note) in zip(axes[1:], diffs, comparisons):
@@ -167,7 +196,7 @@ def plot(pred, comparisons, tr, gdf, out_png, year, risk_vmax=None, diff_vmax=No
         panels.append((ax, im, f"Difference from {label} (Percentage Points)", "both",
                        note if annotate else None))
     for ax, (label, m) in zip(axes[1 + len(comparisons):], absolutes):
-        shown = block_nanmean(m, BLOCK_MAP) * 100
+        shown = mask_blocks(block_nanmean(m, BLOCK_MAP) * 100, masked, BLOCK_MAP)
         im = ax.imshow(shown, extent=extent(shown, BLOCK_MAP), origin="upper",
                        cmap=RISK_CMAP, vmin=0, vmax=vmax, interpolation="nearest", zorder=2)
         panels.append((ax, im, label, "max",
@@ -176,10 +205,45 @@ def plot(pred, comparisons, tr, gdf, out_png, year, risk_vmax=None, diff_vmax=No
     minx, miny, maxx, maxy = gdf.total_bounds
     if footer or any(p[4] for p in panels):    # room below the basin for the notes
         miny -= (0.2 if footer else 0.14) * (maxy - miny)
+    if countries is not None:
+        # widen to show the continent's west coast (within the view's latitudes), with the
+        # same basin-to-frame margin on the east
+        from shapely.geometry import box as _box
+        import geopandas as gpd
+        parts = gpd.GeoSeries([countries.union_all()], crs=countries.crs).explode(index_parts=False)
+        mainland = parts.iloc[[int(np.argmax(parts.area.to_numpy()))]]    # the continent, no islands
+        band = mainland.clip(_box(minx - (maxx - minx), miny, maxx, maxy))
+        pad = minx - band.total_bounds[0] + 0.015 * (maxx - minx)
+        if pad > 0:
+            minx, maxx = minx - pad, maxx + pad
+        # keep the figure's proportions: pad the short side (equally) to COUNTRIES_MAP_ASPECT, panels pulled together, figure height set so each map fills its
+        # cell (colorbar = map width)
+        dy = ((maxx - minx) / COUNTRIES_MAP_ASPECT - (maxy - miny)) / 2
+        if dy >= 0:
+            miny, maxy = miny - dy, maxy + dy
+        else:    # too tall: widen instead, equally on both sides
+            dx = ((maxy - miny) * COUNTRIES_MAP_ASPECT - (maxx - minx)) / 2
+            minx, maxx = minx - dx, maxx + dx
+        wspace = 0.12    # room for the colorbars' end tick labels
+        fig.subplots_adjust(wspace=wspace)
+        sp = fig.subplotpars
+        cell_w = fig.get_figwidth() * (sp.right - sp.left) / (ncol + wspace * (ncol - 1))
+        map_h = cell_w * (maxy - miny) / (maxx - minx)
+        fig.set_figheight(nrow * map_h / (1 - 0.05 - 0.04) / (sp.top - sp.bottom))
     if titles and len(titles) != len(panels):
         raise ValueError(f"{len(titles)} titles for {len(panels)} panels")
+    # notes sit over the country lines: give them a background
+    note_box = (dict(facecolor="white", alpha=0.8, edgecolor="none", pad=1.5) if countries is not None
+                else None)
     for (ax, im, label, extend, basin_note), letter in zip(panels, titles or "ABCDEFGH"):
+        if masked is not None:
+            mask_handle = draw_masked(ax, masked[0], tr, BLOCK_MAP if extend == "max" else BLOCK_DIFF,
+                                      masked[1])
         ax.set_facecolor(OUTSIDE)
+        if countries is not None:    # ocean white, land outside the basin grey
+            ax.set_facecolor("white")
+            countries.plot(ax=ax, color=OUTSIDE, edgecolor="none", zorder=1)
+            countries.boundary.plot(ax=ax, color=COUNTRY_LINE, linewidth=0.4, zorder=2.5)
         gdf.boundary.plot(ax=ax, color=INK_SECONDARY, linewidth=0.7, zorder=3)
         if ti is not None:
             handle = draw_ti(ax, ti)
@@ -188,6 +252,8 @@ def plot(pred, comparisons, tr, gdf, out_png, year, risk_vmax=None, diff_vmax=No
         ax.set_aspect("equal")
         ax.set_xticks([])
         ax.set_yticks([])
+        ax.set_xlabel("")
+        ax.set_ylabel("")
         for s in ax.spines.values():
             s.set_color(GRID)
         cb = fig.colorbar(im, ax=ax, orientation="horizontal", fraction=0.05, pad=0.04)
@@ -199,27 +265,36 @@ def plot(pred, comparisons, tr, gdf, out_png, year, risk_vmax=None, diff_vmax=No
                 fontsize=13, fontweight="bold", color=INK_PRIMARY)
         if basin_note:
             ax.text(0.02, 0.03, basin_note, transform=ax.transAxes, ha="left", va="bottom",
-                    fontsize=11, color=INK_PRIMARY, zorder=4)
+                    fontsize=11, color=INK_PRIMARY, zorder=4, bbox=note_box)
     if ti is not None:
         ti_legend = ti_legend or dict(loc="upper left")
         panels[0][0].legend([handle], [ti_legend.pop("label", "Indigenous territory")],
                             frameon=False, fontsize=9.5, labelcolor=INK_PRIMARY, **ti_legend)
+    elif masked is not None:
+        panels[0][0].legend(handles=[mask_handle], loc="upper left", frameon=False, fontsize=9.5,
+                            labelcolor=INK_PRIMARY)
     if footer:
         first = panels[0][0]
         first.text(0.98, 0.03, footer, transform=first.transAxes, ha="right", va="bottom",
-                   fontsize=9, fontweight="bold", style="italic", color=INK_PRIMARY, zorder=4)
+                   fontsize=9, fontweight="bold", style="italic", color=INK_PRIMARY, zorder=4,
+                   bbox=note_box)
 
-    save_figure(fig, out_png, "forecast_fig", tight=True)
+    if talk:
+        talk_scale(fig, lines=1.3)
+        out_png = talk_png(out_png)
+    save_figure(fig, out_png, "forecast_fig", tight=True, dpi=DPI)
     plt.close(fig)
 
 
-def plot_single(pred, tr, gdf, out_png, year, risk_vmax=None, note=None, title=None, ti=None):
-    """Forecast panel only, vertical colorbar on the right with a ≥ top tick; `note` bottom-left."""
+def plot_single(pred, tr, gdf, out_png, year, risk_vmax=None, note=None, title=None, ti=None,
+                cb_label=None, talk=False, masked=None):
+    """Forecast panel only, vertical colorbar on the right with a ≥ top tick; `note` bottom-left.
+    `pred` can be any fraction map (e.g. an actual year, with its own `cb_label`)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    risk = block_nanmean(pred, BLOCK_MAP) * 100
+    risk = mask_blocks(block_nanmean(pred, BLOCK_MAP) * 100, masked, BLOCK_MAP)
     h, w = risk.shape
     vmax = risk_vmax if risk_vmax is not None else float(np.nanpercentile(risk, 98))
     fig, ax = plt.subplots(figsize=(7.4, 5.6), facecolor=SURFACE)
@@ -231,31 +306,138 @@ def plot_single(pred, tr, gdf, out_png, year, risk_vmax=None, note=None, title=N
     if ti is not None:
         ax.legend([draw_ti(ax, ti)], ["Indigenous territory"], loc="upper left", frameon=False,
                   fontsize=9.5, labelcolor=INK_PRIMARY)
+    elif masked is not None:
+        ax.legend(handles=[draw_masked(ax, masked[0], tr, BLOCK_MAP, masked[1])], loc="upper left",
+                  frameon=False, fontsize=9.5, labelcolor=INK_PRIMARY)
     ax.set_xlim(minx, maxx)
     ax.set_ylim(miny, maxy)
     ax.set_aspect("equal")
     ax.set_xticks([])
     ax.set_yticks([])
+    ax.set_xlabel("")
+    ax.set_ylabel("")
     for s in ax.spines.values():
         s.set_color(GRID)
     cb = fig.colorbar(im, ax=ax, orientation="vertical", fraction=0.046, pad=0.03, extend="max")
     ticks = [t for t in cb.get_ticks() if 0 <= t <= vmax]
     cb.set_ticks(ticks, labels=[f"{t:g}" for t in ticks[:-1]] + [f"≥{ticks[-1]:g}"])
-    cb.set_label(f"Predicted Fire Probability, {year} (%)", fontsize=10.5, color=INK_SECONDARY)
+    cb.set_label(cb_label or f"Predicted Fire Probability, {year} (%)", fontsize=10.5,
+                 color=INK_SECONDARY)
     cb.ax.tick_params(colors=INK_SECONDARY, labelsize=9, length=0)
     cb.outline.set_edgecolor(GRID)
     if title:
         ax.text(0.0, 1.01, title, transform=ax.transAxes, ha="left", va="bottom",
                 fontsize=13, fontweight="bold", color=INK_PRIMARY)
     if note:
-        ax.text(0.02, 0.03, note, transform=ax.transAxes, ha="left", va="bottom",
+        # talk: two lines, so the note stays in the empty SW corner
+        ax.text(0.02, 0.03, note.replace(": ", ":\n", 1) if talk else note, transform=ax.transAxes,
+                ha="left", va="bottom",
                 fontsize=11, color=INK_PRIMARY, zorder=4)
 
-    save_figure(fig, out_png, "forecast_fig", tight=True)
+    if talk:
+        talk_scale(fig, lines=1.3)
+        out_png = talk_png(out_png)
+    save_figure(fig, out_png, "forecast_fig", tight=True, dpi=DPI)
     plt.close(fig)
 
 
+NE_ADMIN1 = "../data/ne_10m_admin_1/ne_10m_admin_1_states_provinces.shp"
+SA_ALBERS = "+proj=aea +lat_0=-32 +lon_0=-60 +lat_1=-5 +lat_2=-42 +datum=WGS84 +units=m +no_defs"
+SA_BBOX = (-82.0, -56.5, -34.0, 13.0)    # lon/lat; fire stays basin-only, this is context
+
+
+def plot_single_context(pred, tr, gdf, out_png, year, admin_shp, risk_vmax=None, note=None,
+                        title=None, cb_label=None, talk=False):
+    """plot_single zoomed out to South America with country outlines (SA Albers equal-area)."""
+    import geopandas as gpd
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from rasterio.transform import Affine
+    from rasterio.warp import Resampling, calculate_default_transform, reproject
+    from shapely.geometry import box
+
+    risk = (block_nanmean(pred, BLOCK_MAP) * 100).astype(np.float32)
+    h, w = risk.shape
+    src_tr = tr * Affine.scale(BLOCK_MAP)
+    src_crs = gdf.crs
+    dst_tr, dw, dh = calculate_default_transform(
+        src_crs, SA_ALBERS, w, h, *rio_bounds(src_tr, w, h))
+    risk_sa = np.full((dh, dw), np.nan, np.float32)
+    reproject(risk, risk_sa, src_transform=src_tr, src_crs=src_crs, dst_transform=dst_tr,
+              dst_crs=SA_ALBERS, resampling=Resampling.nearest, src_nodata=np.nan,
+              dst_nodata=np.nan)
+    basin = gdf.to_crs(SA_ALBERS)
+
+    adm = gpd.read_file(admin_shp, bbox=SA_BBOX)
+    adm = adm[adm["admin"] != "South Georgia and the Islands"]
+    adm = gpd.clip(adm.set_geometry(adm.make_valid()), box(*SA_BBOX))    # drops metropolitan France etc.
+    countries = adm.dissolve("admin").to_crs(SA_ALBERS)
+    view = gpd.GeoSeries([box(*SA_BBOX)], crs="EPSG:4326").to_crs(SA_ALBERS).total_bounds
+
+    vmax = risk_vmax if risk_vmax is not None else float(np.nanpercentile(risk, 98))
+    fig, ax = plt.subplots(figsize=(6.6, 8.4), facecolor=SURFACE)
+    ax.set_facecolor(SURFACE)
+    countries.plot(ax=ax, color=OUTSIDE_LAND, edgecolor="none", zorder=1)
+    im = ax.imshow(risk_sa, extent=[dst_tr.c, dst_tr.c + dw * dst_tr.a,
+                                    dst_tr.f + dh * dst_tr.e, dst_tr.f],
+                   origin="upper", cmap=RISK_CMAP, vmin=0, vmax=vmax, interpolation="nearest",
+                   zorder=2)
+    countries.boundary.plot(ax=ax, color=COUNTRY_LINE, linewidth=0.6, zorder=3)
+    basin.boundary.plot(ax=ax, color=INK_SECONDARY, linewidth=0.8, zorder=4)
+    ax.set_xlim(view[0], view[2])
+    ax.set_ylim(view[1], view[3])
+    ax.set_aspect("equal")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_xlabel("")
+    ax.set_ylabel("")
+    for s in ax.spines.values():
+        s.set_color(GRID)
+    cb = fig.colorbar(im, ax=ax, orientation="vertical", fraction=0.046, pad=0.03, extend="max",
+                      shrink=0.6)
+    ticks = [t for t in cb.get_ticks() if 0 <= t <= vmax]
+    cb.set_ticks(ticks, labels=[f"{t:g}" for t in ticks[:-1]] + [f"≥{ticks[-1]:g}"])
+    cb.set_label(cb_label or f"Predicted Fire Probability, {year} (%)", fontsize=10.5,
+                 color=INK_SECONDARY)
+    cb.ax.tick_params(colors=INK_SECONDARY, labelsize=9, length=0)
+    cb.outline.set_edgecolor(GRID)
+    if title:
+        ax.text(0.0, 1.01, title, transform=ax.transAxes, ha="left", va="bottom",
+                fontsize=13, fontweight="bold", color=INK_PRIMARY)
+    if note:    # the Atlantic in the SE corner is empty
+        ax.text(0.97, 0.03, note.replace(": ", ":\n", 1), transform=ax.transAxes,
+                ha="right", va="bottom", fontsize=11, color=INK_PRIMARY, zorder=5)
+    if talk:
+        talk_scale(fig, lines=1.3)
+        out_png = talk_png(out_png)
+    save_figure(fig, out_png, "forecast_fig", tight=True, dpi=DPI)
+    plt.close(fig)
+
+
+COUNTRIES_MAP_ASPECT = 1.05    # --countries: map width / height (sets the figure's proportions)
+OUTSIDE_LAND = "#e9e7e2"
+COUNTRY_LINE = "#9a9893"
+
+
+def load_countries(admin_shp, crs, gdf):
+    """Natural Earth admin-1 dissolved to countries around the basin, in `crs` (local file, no download)."""
+    import geopandas as gpd
+    from shapely.geometry import box
+    w, so, e, n = gdf.to_crs("EPSG:4326").total_bounds
+    bbox = (w - 25, so - 25, e + 25, n + 25)    # well past any zoomed-out view
+    adm = gpd.read_file(admin_shp, bbox=bbox)
+    adm = gpd.clip(adm.set_geometry(adm.make_valid()), box(*bbox))
+    return adm.dissolve("admin").to_crs(crs)
+
+
+def rio_bounds(transform, w, h):
+    from rasterio.transform import array_bounds
+    return array_bounds(h, w, transform)    # (west, south, east, north)
+
+
 def main():
+    global DPI
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--year", type=int, default=2026)
@@ -301,7 +483,22 @@ def main():
     ap.add_argument("--biome", default=None,
                     help=f"restrict to the basin ∩ this IBGE 'Bioma' in {BIOME_SHP} (e.g. Amazônia)")
     ap.add_argument("--out_png", default=None, help="default out/figures/fig_forecast_<year>.png")
+    ap.add_argument("--single_actual", action="store_true",
+                    help="with --single and one --actual_years Y: map Y's actual burned fraction "
+                         "instead of the forecast (note = its fire-affected area)")
+    ap.add_argument("--talk", action="store_true",
+                    help="presentation pass (bigger text/lines) -> *_talk.png")
+    ap.add_argument("--south_america", nargs="?", const=NE_ADMIN1, default=None, metavar="ADMIN1_SHP",
+                    help="with --single: zoom out to South America + country outlines")
+    ap.add_argument("--countries", nargs="?", const=NE_ADMIN1, default=None, metavar="ADMIN1_SHP",
+                    help=f"multi-panel layout: thin country outlines (bare flag = {NE_ADMIN1})")
+    ap.add_argument("--forest_only", action="store_true",
+                    help="mask out non-forest (previous-year MapBiomas forest < 50%%, 2023 after "
+                         "2024, as the model inputs; grey) in every panel; totals are forest only")
+    ap.add_argument("--forest_dir", default=None, help="default make_ti_bar_figure.FOREST_DIR")
+    ap.add_argument("--dpi", type=int, default=DPI, help="PNG resolution (poster: 600)")
     a = ap.parse_args()
+    DPI = a.dpi
 
     if not a.calibrator and a.level_factor is None and not a.level_chips:
         ap.error("--calibrator '' needs --level_factor or --level_chips")
@@ -323,6 +520,17 @@ def main():
     pred, clim, obs, tr, gdf = load(pred_path, a.label_dir, clim_years,
                                     sorted(set(a.ref_years) | set(a.actual_years)), a.shp,
                                     a.pos_weight, level, cal, a.biome)
+    masked = None
+    if a.forest_only:
+        from make_ti_bar_figure import FOREST_DIR, forest_masks
+        region = ~np.isnan(pred)
+        forest, _ = forest_masks(a.year, tr, pred.shape, a.forest_dir or FOREST_DIR)
+        print(f"[forecast_fig] forest only: {(region & forest).sum() / region.sum():.1%} of the "
+              f"region's pixels")
+        pred = np.where(forest, pred, np.nan)
+        clim = np.where(forest, clim, np.nan)
+        obs = {y: np.where(forest, r, np.nan).astype(np.float32) for y, r in obs.items()}
+        masked = (region, "Non-forest", forest)
     refs = {y: obs[y] for y in a.ref_years}
     import rasterio as rio
     absolutes = []
@@ -360,16 +568,33 @@ def main():
             hi = min(hi, a.interval_cap * map_km2(clim, tr) / map_km2(pred, tr))
             print(f"[forecast_fig] capped upper multiplier x{hi:.2f} ({a.interval_cap} x climatology)")
         interval = (lo, hi)
+    if a.single and a.single_actual:
+        if len(a.actual_years) != 1:
+            ap.error("--single_actual needs exactly one --actual_years")
+        y = a.actual_years[0]
+        if a.south_america:
+            plot_single_context(obs[y], tr, gdf, out_png, y, a.south_america, a.risk_vmax,
+                                f"Fire affected: {area_label(map_km2(obs[y], tr))}",
+                                a.titles[0] if a.titles else None,
+                                cb_label=f"Fire-Affected Fraction, {y} (%)", talk=a.talk)
+            return
+        plot_single(obs[y], tr, gdf, out_png, y, a.risk_vmax,
+                    f"Fire affected: {area_label(map_km2(obs[y], tr))}",
+                    a.titles[0] if a.titles else None, ti,
+                    cb_label=f"Fire-Affected Fraction, {y} (%)", talk=a.talk)
+        return
     if a.single:
         change = f"{np.nanmean(pred) / np.nanmean(clim) - 1:+.0%}".replace("-", "−")
         plot_single(pred, tr, gdf, out_png, a.year, a.risk_vmax, f"{change} vs {clim_label}",
-                    a.titles[0] if a.titles else None, ti)
+                    a.titles[0] if a.titles else None, ti, talk=a.talk, masked=masked)
         return
     plot(pred, comparisons, tr, gdf, out_png, a.year, a.risk_vmax, a.diff_vmax,
          a.annotate_total, absolutes, a.titles, a.footer, ti,
          # the biome's NW corner (Roraima) fills the upper left; use the empty SW corner
          dict(loc="lower left", bbox_to_anchor=(0, 0.13), label="Indigenous\nterritory")
-         if a.biome else None, interval)
+         if a.biome else None, interval, talk=a.talk,
+         countries=load_countries(a.countries, gdf.crs, gdf) if a.countries else None,
+         masked=masked)
 
 
 if __name__ == "__main__":
