@@ -249,3 +249,9 @@ notes/
 # Local python settings
 .python-version
 .vscode
+
+# Some bash scripts
+bash_helpers/
+
+# PDFs
+*.pdf

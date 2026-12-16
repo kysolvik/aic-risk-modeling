@@ -2,7 +2,8 @@
 
 All series are scored on one fold's eval-year chips; a block is positive if any pixel burned.
 Compare models at a fixed scale: block prevalence (and PR-AUC) rises with block size.
-Usage: make_pyramid_figure.py [--score_pool mean|max] [--from_csv CSV]"""
+Usage: make_pyramid_figure.py [--score_pool mean|max] [--from_csv CSV]
+       [--add_model NAME=ARCH ...] [--show NAME ...] [--talk --highlight NAME ...]"""
 
 import argparse
 import csv
@@ -16,6 +17,7 @@ from style import INK_SECONDARY, SURFACE, save_figure, style_axes
 
 DEFAULT_BLOCKS = [1, 2, 4, 8, 16, 32, 64, 128]
 KM_PER_PIXEL = 0.463312716528
+DPI = 300             # PNG resolution; --dpi overrides
 
 MODELS = [
     ("Factored",  "factored_v3p_union4_monthlyattn_wide_yeargain", "#0072b2", "-",  "o"),
@@ -220,7 +222,78 @@ def plot(series, blocks, out_png):
                fontsize=9.5, labelcolor=INK_SECONDARY,
                bbox_to_anchor=(0.5, 0.0), columnspacing=1.6, handlelength=2.6)
     fig.tight_layout(rect=[0, 0.1, 1, 1.0])
-    save_figure(fig, out_png, "pyramid_fig")
+    save_figure(fig, out_png, "pyramid_fig", dpi=DPI)
+    plt.close(fig)
+
+
+TALK_COLORS = ["#0072b2", "#d55e00", "#009e73", "#cc79a7"]
+TALK_NAMES = {"Factored": "Factored Fusion", "U-Net": "UNet", "Burn frequency": "Burn Frequency",
+              "Last-year burn": "Last-Year Burn", "Random": "Random Guess"}
+OTHER_NN = "Other Neural Networks"
+# --others separate: one thin line each, colour + marker (marker = second cue for CVD green/pink)
+OTHER_STYLES = [("#e69f00", "s"), ("#009e73", "^"), ("#cc79a7", "D"), ("#56b4e9", "v")]
+
+
+def plot_talk(series, blocks, out_png, highlight, dashed=(), others="grey", on_top=(),
+              width_scale=1.0, height_scale=1.0):
+    """PR-AUC only: `highlight` series in colour (in order), other models thin grey under one
+    legend entry, baselines and Random in their paper styles; x axis in km. `dashed` highlight
+    series are drawn dashed on top, so a solid series they overlap still shows through.
+    others="separate" gives each non-highlight model its own thin coloured line + legend entry;
+    `on_top` series are drawn above everything else."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    base_names = {b[0] for b in BASELINES} | {RANDOM[0]}
+    fig, ax = plt.subplots(figsize=(9.6 * width_scale, 6.2 * height_scale), facecolor=SURFACE)
+    style_axes(ax)
+    xs = np.arange(len(blocks))
+    other_drawn = False
+    other_styles = iter(OTHER_STYLES)
+    for s in series:
+        y = [lvl["pr_auc"] for lvl in s["levels"]]
+        name = s["name"]
+        if name in highlight:
+            col = TALK_COLORS[highlight.index(name) % len(TALK_COLORS)]
+            dash = name in dashed
+            ax.plot(xs, y, color=col, linewidth=4.0, marker="o", markersize=9,
+                    markeredgecolor=SURFACE, markeredgewidth=1.0,
+                    zorder=10 if name in on_top else 9 if dash else 8,
+                    linestyle=(0, (2.2, 1.6)) if dash else "-",
+                    label=TALK_NAMES.get(name, name))
+        elif name in base_names:
+            col, ls, mk, _ = _style_for(name)
+            ax.plot(xs, y, color=col, linestyle=ls, linewidth=3.0, marker=mk or None,
+                    markersize=8, zorder=4, label=TALK_NAMES.get(name, name))
+        elif others == "separate":
+            col, mk = next(other_styles)
+            ax.plot(xs, y, color=col, linewidth=2.4, marker=mk, markersize=7,
+                    markeredgecolor=SURFACE, markeredgewidth=0.8, zorder=5,
+                    label=TALK_NAMES.get(name, name))
+        else:
+            ax.plot(xs, y, color="#b6b4ab", linewidth=1.6, zorder=3,
+                    label=None if other_drawn else OTHER_NN)
+            other_drawn = True
+    ax.set_xticks(xs)
+    ax.set_xticklabels([f"{b * KM_PER_PIXEL:.2g}" if b * KM_PER_PIXEL < 10 else f"{b * KM_PER_PIXEL:.0f}"
+                        for b in blocks], fontsize=15, color=INK_SECONDARY)
+    ax.set_xlabel("Spatial Scale (km)", fontsize=17, color=INK_SECONDARY)
+    ax.set_ylabel("Accuracy (PR-AUC)", fontsize=17, color=INK_SECONDARY)
+    ax.tick_params(colors=INK_SECONDARY, labelsize=15, length=0)
+    ax.set_xlim(-0.3, len(blocks) - 1 + 0.3)
+    ax.set_ylim(0, 1.0)
+    h, l = ax.get_legend_handles_labels()
+    first = [TALK_NAMES.get(n, n) for n in highlight]
+    order = sorted(range(len(l)), key=lambda i: (l[i] not in first,
+                                                 first.index(l[i]) if l[i] in first else 0))
+    big = len(l) > 8    # a 9th entry reaches the Random line: tighter rows on an opaque box
+    ax.legend([h[i] for i in order], [l[i] for i in order], loc="lower right", frameon=big,
+              facecolor=SURFACE, edgecolor="none", framealpha=1.0,
+              labelspacing=0.3 if big else 0.5, fontsize=14.5, labelcolor=INK_SECONDARY,
+              handlelength=2.4)
+    fig.tight_layout()
+    save_figure(fig, out_png, "pyramid_fig", dpi=DPI)
     plt.close(fig)
 
 
@@ -263,7 +336,24 @@ def load_from_csv(path):
     return series, blocks
 
 
+def append_extra_series(series, from_csv, items):
+    """Append NAME series from other score CSVs; their eval blocks must match from_csv exactly."""
+    def eval_set(path):
+        return {(int(r["block"]), r["n_blocks"], r["prevalence"]) for r in csv.DictReader(open(path))}
+    base = eval_set(from_csv)
+    for item in items:
+        path, _, name = item.partition("=")
+        if eval_set(path) != base:
+            raise ValueError(f"{path} was scored on a different eval set than {from_csv}")
+        extra, _ = load_from_csv(path)
+        found = [x for x in extra if x["name"] == name]
+        if not found:
+            raise ValueError(f"no series {name!r} in {path}")
+        series.extend(found)
+
+
 def main():
+    global DPI
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--label-dir", default=DEFAULT_LABEL_DIR)
@@ -279,15 +369,65 @@ def main():
                     help="restyle from a cached CSV")
     ap.add_argument("--out_png", default=None,
                     help="default out/figures/fig_pyramid_<fold>.png")
+    ap.add_argument("--add_model", nargs="+", default=[], metavar="NAME=ARCH",
+                    help="with --from_csv: score these archs' <fold> chips and append them; the "
+                         "merged CSV goes next to --out_png (never over --from_csv)")
+    ap.add_argument("--extra_series", nargs="+", default=[], metavar="CSV=NAME",
+                    help="with --from_csv: add series NAME from another score CSV (same eval set)")
+    ap.add_argument("--show", nargs="+", default=None, metavar="NAME",
+                    help="series to draw (default all; Random is always drawn)")
+    ap.add_argument("--talk", action="store_true", help="presentation layout (PR-AUC, km axis)")
+    ap.add_argument("--width_scale", type=float, default=1.0,
+                    help="--talk: figure width multiplier (height unchanged)")
+    ap.add_argument("--height_scale", type=float, default=1.0,
+                    help="--talk: figure height multiplier (width unchanged)")
+    ap.add_argument("--highlight", nargs="+", default=["Factored"], metavar="NAME",
+                    help="--talk: series drawn in colour, in this order")
+    ap.add_argument("--others", choices=["grey", "separate"], default="grey",
+                    help="--talk: non-highlight models as one grey legend entry or each in colour")
+    ap.add_argument("--on_top", nargs="+", default=[], metavar="NAME",
+                    help="--talk: highlight series drawn above all others")
+    ap.add_argument("--dashed", nargs="+", default=[], metavar="NAME",
+                    help="--talk: highlight series drawn dashed on top (for overlapping lines)")
+    ap.add_argument("--dpi", type=int, default=DPI, help="PNG resolution (poster: 600)")
     args = ap.parse_args()
+    DPI = args.dpi
     suffix = "" if args.score_pool == "mean" else f"_{args.score_pool}pool"
     out_png = args.out_png or f"out/figures/fig_pyramid_{args.fold}{suffix}.png"
     out_csv = os.path.splitext(out_png)[0] + ".csv"
 
     if args.from_csv:
         series, blocks = load_from_csv(args.from_csv)
+        if args.add_model:
+            if os.path.abspath(out_csv) == os.path.abspath(args.from_csv):
+                ap.error("--add_model would overwrite --from_csv; pass a different --out_png")
+            years = [int(y) for y in args.years.split(",")]
+            rows = list(csv.DictReader(open(args.from_csv)))
+            for item in args.add_model:
+                name, _, arch = item.partition("=")
+                spec = [(os.path.join(args.preds_root, arch, args.fold, str(y), "chips"), y)
+                        for y in years]
+                print(f"[pyramid_fig] {name}: {arch}/{args.fold} {years}", flush=True)
+                levels = model_levels(spec, blocks, args.score_pool)
+                rows = [r for r in rows if r["model"] != name]
+                rows += [{"model": name, "km": round(lvl["block"] * KM_PER_PIXEL, 3), **lvl}
+                         for lvl in levels]
+                for lvl in levels:
+                    print(f"  {lvl['block']:>4} px  PR-AUC {lvl['pr_auc']:.3f}")
+            write_csv(rows, out_csv)
+            series, blocks = load_from_csv(out_csv)
+        append_extra_series(series, args.from_csv, args.extra_series)
         _append_random(series)
-        plot(series, blocks, out_png)
+        if args.show:
+            missing = set(args.show) - {s["name"] for s in series}
+            if missing:
+                ap.error(f"--show: no series {sorted(missing)}")
+            series = [s for s in series if s["name"] in args.show or s["name"] == RANDOM[0]]
+        if args.talk:
+            plot_talk(series, blocks, out_png, args.highlight, args.dashed, args.others, args.on_top,
+                      width_scale=args.width_scale, height_scale=args.height_scale)
+        else:
+            plot(series, blocks, out_png)
         return
 
     blocks = ([int(b) for b in args.blocks.split(",") if b.strip()]

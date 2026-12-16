@@ -8,12 +8,15 @@ from . import losses
 class SegmentationMetrics:
     """Accumulates binary IoU, ROC AUC, PR AUC and area ratio over batches.
 
-    area_ratio = expected / actual positives, after deflating by the loss's pos_weight."""
+    area_ratio = expected / actual positives, after deflating by the loss's pos_weight.
+    ignore_negative: pixels labelled < 0 (region_mask.IGNORE) are left out entirely."""
 
-    def __init__(self, num_thresholds=512, iou_threshold=0.5, pos_weight=1.0):
+    def __init__(self, num_thresholds=512, iou_threshold=0.5, pos_weight=1.0,
+                 ignore_negative=False):
         self.num_thresholds = num_thresholds
         self.iou_threshold = iou_threshold
         self.pos_weight = pos_weight
+        self.ignore_negative = ignore_negative
         self.reset()
 
     def reset(self):
@@ -25,6 +28,10 @@ class SegmentationMetrics:
     @torch.no_grad()
     def update(self, y_true, y_pred):
         y_pred = y_pred.detach().float().flatten().clamp(0.0, 1.0)
+        if self.ignore_negative:
+            y_true = y_true.detach().flatten()
+            keep = y_true >= 0
+            y_pred, y_true = y_pred[keep], y_true[keep]
         y_true = y_true.detach().bool().flatten()
         self.pred_sum += float(
             losses.deflate_probs(y_pred, self.pos_weight).sum())
