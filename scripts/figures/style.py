@@ -15,6 +15,7 @@ CALIBRATOR = "out/cv/calibrator_platt_cv2018_2023.npz"
 LABEL_DIR = "out/label_mosaics_v3p_union4"
 TI_SHP = "../data/terras_indigenas/Tis_junho2026/Tis_TerritoriosIndigenas.shp"    # RAISG
 BIOME_SHP = "../data/biomes/lm_bioma_250.shp"    # IBGE 1:250k
+ECOREGION_SHP = "../data/ecoregions/Biomes_and_Ecoregions_2017.shp"    # RESOLVE 2017 (updated WWF), CC-BY 4.0
 TI_COLOR = "#6a3d9a"    # purple: distinct from both the risk and difference colormaps
 
 
