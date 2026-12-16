@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aic-risk-modeling"
-version = "0.3.7"
+version = "0.3.9"
 description = "Amazon fire risk modeling utilities"
 readme = "README.md"
 license = { text = "MIT" }
@@ -36,6 +36,7 @@ torch_cpu = [
 
 [dependency-groups]
 dev = ["pytest>=8"]
+figures = ["matplotlib>=3.8"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
