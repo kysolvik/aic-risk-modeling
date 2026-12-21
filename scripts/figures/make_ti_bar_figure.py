@@ -14,7 +14,7 @@ import numpy as np
 
 from aic_risk_modeling.eval.calibration import load_calibrator, to_prob
 from aic_risk_modeling.eval.chips import basin_mask
-from style import (BIOME_SHP, CALIBRATOR, INK_PRIMARY, INK_SECONDARY, LABEL_DIR, OUTSIDE, SHP,
+from style import (BIOME_SHP, CALIBRATOR, INK_PRIMARY, INK_SECONDARY, LABEL_DIR, SHADE, SHP,
                    SURFACE, TI_COLOR, TI_SHP, save_figure, style_axes, talk_png,
                    talk_scale)
 
@@ -44,10 +44,10 @@ def rasterize_shp(path, crs, transform, shape, field=None, value=None):
 
 
 def read_grid(path, tr, shape):
-    """Band 1 of a raster that must be on the prediction grid."""
+    """Band 1 of a raster that must be on the prediction grid (origins may differ by centimetres)."""
     import rasterio as rio
     with rio.open(path) as s:
-        if s.transform != tr or s.shape != shape:
+        if not s.transform.almost_equals(tr, precision=0.1) or s.shape != shape:
             raise ValueError(f"{path} is not on the prediction grid")
         return s.read(1)
 
@@ -160,14 +160,14 @@ def plot_timeline(series, ylabel, out_png, fmt="{:.0f}", interval_label=None):
                         xytext=(7, -5) if iv else (0, 8), ha="left" if iv else "center",
                         va="top" if iv else "baseline",
                         textcoords="offset points", fontsize=9.5, color=INK_SECONDARY,
-                        zorder=6, bbox=dict(boxstyle="square,pad=0.15", fc=OUTSIDE, ec="none"))
+                        zorder=6, bbox=dict(boxstyle="square,pad=0.15", fc=SHADE, ec="none"))
         ax.axhline(np.mean(list(actual.values())), color=color, linewidth=0.9, alpha=0.7,
                    linestyle=(0, (1, 2)), zorder=3)
     actual_years = sorted(set().union(*(a for _, _, a, _, _ in series)))
     forecast_years = sorted(set().union(*(f for _, _, _, f, _ in series)))
     years = sorted(set(actual_years) | set(forecast_years))
     right = forecast_years[-1] + (0.8 if any(iv for *_, iv in series) else 0.5)    # room for labels
-    ax.axvspan(forecast_years[0] - 0.5, right, color=OUTSIDE, zorder=0.2, lw=0)    # under the grid
+    ax.axvspan(forecast_years[0] - 0.5, right, color=SHADE, zorder=0.2, lw=0)    # under the grid
     ax.text((forecast_years[0] - 0.5 + right) / 2, top * 1.13, "Forecast", ha="center",
             va="top", fontsize=9.5, color=INK_SECONDARY)
     ax.set_xticks(years)
@@ -213,7 +213,7 @@ def plot_pred_vs_actual(actual, pred, iv, forecast_years, ylabel, out_png, inter
                     textcoords="offset points", fontsize=9.5, color=INK_SECONDARY, zorder=7)
     top = hi.max()
     right = yp[-1] + 0.5
-    ax.axvspan(fy[0] - 0.5, right, color=OUTSIDE, zorder=0.2, lw=0)
+    ax.axvspan(fy[0] - 0.5, right, color=SHADE, zorder=0.2, lw=0)
     ax.text((fy[0] - 0.5 + right) / 2, top * 1.13, "Forecast", ha="center", va="top", fontsize=9.5,
             color=INK_SECONDARY)
     years = sorted(set(ya) | set(yp))

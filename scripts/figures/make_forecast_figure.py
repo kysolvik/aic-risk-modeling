@@ -14,14 +14,13 @@ import numpy as np
 
 from aic_risk_modeling.eval.calibration import deflate, load_calibrator, to_prob
 from aic_risk_modeling.eval.chips import basin_mask, block_nanmean, chip_pairs
-from style import (BIOME_SHP, CALIBRATOR, DIFF_CMAP, GRID, INK_PRIMARY, INK_SECONDARY, LABEL_DIR,
-                   OUTSIDE, RISK_CMAP, SHP, SURFACE, TI_COLOR, TI_SHP, save_figure, talk_png,
-                   talk_scale)
+from style import (BIOME_SHP, CALIBRATOR, DIFF_CMAP, GRID, INK_PRIMARY, INK_SECONDARY, LABEL_DIR, MAP_BLOCK,
+                   OUTSIDE, RISK_CMAP, SHADE, SHP, SURFACE, TI_COLOR, TI_SHP, panel_box, save_figure, smooth_outline,
+                   talk_png, talk_scale)
 
 PRED_ROOT = "out/cv/preds/factored_v3p_union4_monthlyattn_wide_yeargain/final_all"
 DPI = 300             # PNG resolution; --dpi overrides
-BLOCK_MAP = 8
-BLOCK_DIFF = 16    # ~7.4 km: smooths the k/13 steps of a 13-year pixel climatology
+BLOCK_MAP = BLOCK_DIFF = MAP_BLOCK    # ~5 km; also smooths the k/13 steps of a 13-year pixel climatology
 MASKED_COLOR = "#cfcdc6"    # --forest_only: in-region pixels masked out (non-forest)
 
 
@@ -122,6 +121,20 @@ def load(pred_path, label_dir, clim_years, ref_years, shp, pos_weight, level, ca
     return pred, clim, refs, tr, gdf
 
 
+def forest_climatology(label_dir, years, region, tr, forest_dir):
+    """(mean yearly burned forest fraction per pixel, burned share of forest per BLOCK_DIFF block) over
+    `years`, each year inside its own previous-year forest."""
+    from make_ti_bar_figure import forest_masks, read_grid
+    burned, forest = (np.zeros(region.shape, np.float32) for _ in range(2))
+    for y in years:
+        f = forest_masks(y, tr, region.shape, forest_dir)[0] & region
+        burned += (read_grid(os.path.join(label_dir, f"label_{y}.tif"), tr, region.shape) > 0) & f
+        forest += f
+    share = block_nanmean(forest, BLOCK_DIFF)
+    blocks = np.divide(block_nanmean(burned, BLOCK_DIFF), share, out=np.full(share.shape, np.nan), where=share > 0)
+    return np.where(region, burned / len(years), np.nan), blocks
+
+
 def mask_blocks(blocks, masked, b):
     """NaN the b x b blocks where most of the region's pixels are masked out (`masked` =
     (region, label, keep)); block means otherwise come from the kept pixels only."""
@@ -147,9 +160,10 @@ def draw_masked(ax, masked, tr, b, label):
 
 def plot(pred, comparisons, tr, gdf, out_png, year, risk_vmax=None, diff_vmax=None,
          annotate=False, absolutes=(), titles=None, footer=None, ti=None, ti_legend=None,
-         interval=None, talk=False, countries=None, masked=None):
+         interval=None, talk=False, countries=None, masked=None, pred_label=None):
     """countries: GeoDataFrame of country polygons (gdf's CRS), drawn as thin outlines.
-    Panel A = forecast; one difference panel per (label, reference map, basin note); one
+    Panel A = forecast; one difference panel per (label, reference map or its BLOCK_DIFF
+    blocks, basin note); one
     panel per (colorbar label, map) on panel A's scale. `titles` replace the panel letters;
     `footer` goes in small bold italic text in panel A's bottom-right corner; `ti` = TI outlines,
     `ti_legend` = their legend placement kwargs (default upper left); `interval` = (lo, hi)
@@ -162,8 +176,8 @@ def plot(pred, comparisons, tr, gdf, out_png, year, risk_vmax=None, diff_vmax=No
 
     risk = mask_blocks(block_nanmean(pred, BLOCK_MAP) * 100, masked, BLOCK_MAP)
     pred_d = block_nanmean(pred, BLOCK_DIFF)
-    diffs = [mask_blocks((pred_d - block_nanmean(ref, BLOCK_DIFF)) * 100, masked, BLOCK_DIFF)
-             for _, ref, _ in comparisons]
+    diffs = [mask_blocks((pred_d - (block_nanmean(ref, BLOCK_DIFF) if ref.shape == pred.shape else ref)) * 100,
+                         masked, BLOCK_DIFF) for _, ref, _ in comparisons]
 
     def extent(arr, b):
         h, w = arr.shape
@@ -186,7 +200,7 @@ def plot(pred, comparisons, tr, gdf, out_png, year, risk_vmax=None, diff_vmax=No
     panels = [(axes[0], axes[0].imshow(risk, extent=extent(risk, BLOCK_MAP), origin="upper",
                                        cmap=RISK_CMAP, vmin=0, vmax=vmax,
                                        interpolation="nearest", zorder=2),
-               f"Predicted Fire Probability, {year} (%)", "max",
+               pred_label or f"Predicted Fire Probability, {year} (%)", "max",
                pred_note if annotate and (absolutes or talk) else None)]
     dmax = diff_vmax if diff_vmax is not None else float(np.nanpercentile(np.abs(diffs[0]), 98))
     cmap = LinearSegmentedColormap.from_list("diff", DIFF_CMAP)
@@ -242,7 +256,7 @@ def plot(pred, comparisons, tr, gdf, out_png, year, risk_vmax=None, diff_vmax=No
         ax.set_facecolor(OUTSIDE)
         if countries is not None:    # ocean white, land outside the basin grey
             ax.set_facecolor("white")
-            countries.plot(ax=ax, color=OUTSIDE, edgecolor="none", zorder=1)
+            countries.plot(ax=ax, color=SHADE, edgecolor="none", zorder=1)
             countries.boundary.plot(ax=ax, color=COUNTRY_LINE, linewidth=0.4, zorder=2.5)
         gdf.boundary.plot(ax=ax, color=INK_SECONDARY, linewidth=0.7, zorder=3)
         if ti is not None:
@@ -254,15 +268,18 @@ def plot(pred, comparisons, tr, gdf, out_png, year, risk_vmax=None, diff_vmax=No
         ax.set_yticks([])
         ax.set_xlabel("")
         ax.set_ylabel("")
-        for s in ax.spines.values():
-            s.set_color(GRID)
+        panel_box(ax)
         cb = fig.colorbar(im, ax=ax, orientation="horizontal", fraction=0.05, pad=0.04)
         bound_ticks(cb, extend)
         cb.set_label(label, fontsize=10.5, color=INK_SECONDARY)
         cb.ax.tick_params(colors=INK_SECONDARY, labelsize=9, length=0)
         cb.outline.set_visible(False)
-        ax.text(0.0, 1.01, letter, transform=ax.transAxes, ha="left", va="bottom",
-                fontsize=13, fontweight="bold", color=INK_PRIMARY)
+        if countries is not None and not titles:    # letter inside the frame, top right
+            ax.text(0.98, 0.975, letter, transform=ax.transAxes, ha="right", va="top",
+                    fontsize=15, fontweight="bold", color=INK_PRIMARY, zorder=4)
+        else:
+            ax.text(0.0, 1.01, letter, transform=ax.transAxes, ha="left", va="bottom",
+                    fontsize=13, fontweight="bold", color=INK_PRIMARY)
         if basin_note:
             ax.text(0.02, 0.03, basin_note, transform=ax.transAxes, ha="left", va="bottom",
                     fontsize=11, color=INK_PRIMARY, zorder=4, bbox=note_box)
@@ -316,8 +333,7 @@ def plot_single(pred, tr, gdf, out_png, year, risk_vmax=None, note=None, title=N
     ax.set_yticks([])
     ax.set_xlabel("")
     ax.set_ylabel("")
-    for s in ax.spines.values():
-        s.set_color(GRID)
+    panel_box(ax)
     cb = fig.colorbar(im, ax=ax, orientation="vertical", fraction=0.046, pad=0.03, extend="max")
     ticks = [t for t in cb.get_ticks() if 0 <= t <= vmax]
     cb.set_ticks(ticks, labels=[f"{t:g}" for t in ticks[:-1]] + [f"≥{ticks[-1]:g}"])
@@ -392,8 +408,7 @@ def plot_single_context(pred, tr, gdf, out_png, year, admin_shp, risk_vmax=None,
     ax.set_yticks([])
     ax.set_xlabel("")
     ax.set_ylabel("")
-    for s in ax.spines.values():
-        s.set_color(GRID)
+    panel_box(ax)
     cb = fig.colorbar(im, ax=ax, orientation="vertical", fraction=0.046, pad=0.03, extend="max",
                       shrink=0.6)
     ticks = [t for t in cb.get_ticks() if 0 <= t <= vmax]
@@ -437,7 +452,7 @@ def rio_bounds(transform, w, h):
 
 
 def main():
-    global DPI
+    global DPI, BLOCK_MAP, BLOCK_DIFF
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--year", type=int, default=2026)
@@ -452,6 +467,8 @@ def main():
     ap.add_argument("--label_dir", default=LABEL_DIR)
     ap.add_argument("--clim_years", default=None, help="default 2013-<year - 1>")
     ap.add_argument("--shp", default=SHP)
+    ap.add_argument("--smooth_outline", action="store_true",
+                    help="draw the region outline smoothed (for the biogeographic limit)")
     ap.add_argument("--risk_vmax", type=float, default=None,
                     help="panel A max in %%; default 98th percentile")
     ap.add_argument("--diff_vmax", type=float, default=None,
@@ -493,16 +510,25 @@ def main():
     ap.add_argument("--countries", nargs="?", const=NE_ADMIN1, default=None, metavar="ADMIN1_SHP",
                     help=f"multi-panel layout: thin country outlines (bare flag = {NE_ADMIN1})")
     ap.add_argument("--forest_only", action="store_true",
-                    help="mask out non-forest (previous-year MapBiomas forest < 50%%, 2023 after "
-                         "2024, as the model inputs; grey) in every panel; totals are forest only")
+                    help="mask out non-forest (grey); totals are forest only. Every year, past ones "
+                         "included, uses its own previous-year MapBiomas forest (>= 50%%; 2023 is the "
+                         "newest, used after 2024, as in the model inputs)")
     ap.add_argument("--forest_dir", default=None, help="default make_ti_bar_figure.FOREST_DIR")
+    ap.add_argument("--block", type=int, default=BLOCK_MAP,
+                    help="map cell in 463 m pixels: 8 = 3.7 km, 11 = 5.1 km, 22 = 10.2 km (totals unaffected)")
     ap.add_argument("--dpi", type=int, default=DPI, help="PNG resolution (poster: 600)")
+    ap.add_argument("--observed", action="store_true",
+                    help="panel A = --year's actual fire-affected fraction (labels, no model or calibrator) "
+                         "instead of a forecast; the mean may include --year")
     a = ap.parse_args()
     DPI = a.dpi
+    BLOCK_MAP = BLOCK_DIFF = a.block
 
     if not a.calibrator and a.level_factor is None and not a.level_chips:
         ap.error("--calibrator '' needs --level_factor or --level_chips")
     cal = load_calibrator(a.calibrator) if a.calibrator else None
+    if a.observed:
+        cal, a.pred = (lambda q: q), os.path.join(a.label_dir, f"label_{a.year}.tif")    # labels as 0/1
     if cal is not None:
         level = None
         print(f"[forecast_fig] calibrator {a.calibrator}")
@@ -511,7 +537,7 @@ def main():
         print(f"[forecast_fig] level factor (deflated expected / actual) = {level:.3f}")
     lo, _, hi = (a.clim_years or f"2013-{a.year - 1}").partition("-")
     clim_years = list(range(int(lo), int(hi or lo) + 1))
-    if max(clim_years) >= a.year:
+    if max(clim_years) >= a.year and not a.observed:
         raise ValueError(f"climatology {clim_years[0]}-{clim_years[-1]} reaches the forecast year {a.year}")
     pred_path = a.pred or os.path.join(PRED_ROOT, str(a.year), "preds_out.tif")
     out_png = a.out_png or f"out/figures/fig_forecast_{a.year}.png"
@@ -520,7 +546,9 @@ def main():
     pred, clim, obs, tr, gdf = load(pred_path, a.label_dir, clim_years,
                                     sorted(set(a.ref_years) | set(a.actual_years)), a.shp,
                                     a.pos_weight, level, cal, a.biome)
-    masked = None
+    if a.smooth_outline:
+        gdf = smooth_outline(gdf)
+    masked, clim_map = None, clim
     if a.forest_only:
         from make_ti_bar_figure import FOREST_DIR, forest_masks
         region = ~np.isnan(pred)
@@ -528,8 +556,10 @@ def main():
         print(f"[forecast_fig] forest only: {(region & forest).sum() / region.sum():.1%} of the "
               f"region's pixels")
         pred = np.where(forest, pred, np.nan)
-        clim = np.where(forest, clim, np.nan)
-        obs = {y: np.where(forest, r, np.nan).astype(np.float32) for y, r in obs.items()}
+        fdir = a.forest_dir or FOREST_DIR
+        clim, clim_map = forest_climatology(a.label_dir, clim_years, region, tr, fdir)
+        obs = {y: np.where(forest_masks(y, tr, pred.shape, fdir)[0], r, np.nan).astype(np.float32)
+               for y, r in obs.items()}
         masked = (region, "Non-forest", forest)
     refs = {y: obs[y] for y in a.ref_years}
     import rasterio as rio
@@ -544,17 +574,18 @@ def main():
         absolutes.append((f"Predicted Fire Probability, {y} (%)", extra))
         print(f"[forecast_fig] {y} forecast basin burned fraction: {np.nanmean(extra):.4f}")
     absolutes += [(f"Actual Burned Fraction, {y} (%)", obs[y]) for y in a.actual_years]
-    print(f"[forecast_fig] basin burned fraction: forecast {np.nanmean(pred):.4f}, "
-          f"climatology {np.nanmean(clim):.4f} (ratio {np.nanmean(pred) / np.nanmean(clim):.2f})")
+    pred_km2 = map_km2(pred, tr)
+    print(f"[forecast_fig] fire affected: forecast {pred_km2 / 1e3:.1f}k km², climatology "
+          f"{map_km2(clim, tr) / 1e3:.1f}k km² (ratio {pred_km2 / map_km2(clim, tr):.2f})")
     clim_label = f"{clim_years[0]}–{clim_years[-1]} mean"
     comparisons = [(f"{clim_years[0]}–{clim_years[-1]} Mean", clim, clim_label)]
     comparisons += [(f"{y} Actual", r, f"{y} actual") for y, r in refs.items()]
-    comparisons = [(label, ref, "Fire affected: {}\nvs {} ({})".format(
-        f"{np.nanmean(pred) / np.nanmean(ref) - 1:+.0%}".replace("-", "−"), note,
+    comparisons = [(label, clim_map if ref is clim else ref, "Fire affected: {}\nvs {} ({})".format(
+        f"{pred_km2 / map_km2(ref, tr) - 1:+.0%}".replace("-", "−"), note,
         area_label(map_km2(ref, tr))))
         for label, ref, note in comparisons]
-    for _, ref, note in comparisons:
-        print(f"[forecast_fig] {note.splitlines()[1]}: {np.nanmean(ref):.4f} ({note.splitlines()[0]})")
+    for _, _, note in comparisons:
+        print("[forecast_fig] " + " ".join(note.splitlines()))
     for y in a.actual_years:
         print(f"[forecast_fig] {y} actual burned fraction: {np.nanmean(obs[y]):.4f}")
     ti = load_ti(a.ti_shp, gdf) if a.ti_shp else None
@@ -584,7 +615,7 @@ def main():
                     cb_label=f"Fire-Affected Fraction, {y} (%)", talk=a.talk)
         return
     if a.single:
-        change = f"{np.nanmean(pred) / np.nanmean(clim) - 1:+.0%}".replace("-", "−")
+        change = f"{pred_km2 / map_km2(clim, tr) - 1:+.0%}".replace("-", "−")
         plot_single(pred, tr, gdf, out_png, a.year, a.risk_vmax, f"{change} vs {clim_label}",
                     a.titles[0] if a.titles else None, ti, talk=a.talk, masked=masked)
         return
@@ -594,7 +625,7 @@ def main():
          dict(loc="lower left", bbox_to_anchor=(0, 0.13), label="Indigenous\nterritory")
          if a.biome else None, interval, talk=a.talk,
          countries=load_countries(a.countries, gdf.crs, gdf) if a.countries else None,
-         masked=masked)
+         masked=masked, pred_label=f"Fire-Affected Fraction, {a.year} (%)" if a.observed else None)
 
 
 if __name__ == "__main__":

@@ -12,8 +12,10 @@ import os
 import numpy as np
 
 from make_shapley_figure import GROUPS as DRIVER_GROUPS
-from style import CALIBRATOR, INK_PRIMARY, INK_SECONDARY, SURFACE, save_figure
+from style import INK_PRIMARY, INK_SECONDARY, SURFACE, save_figure
 
+CALIBRATOR = "out/cv/region_raisg/calibrator_platt_final.npz"
+DRIVER_GROUPS = [g for g in DRIVER_GROUPS if g[0] != "shapley_human"]    # the paper's five groups
 INPUT_FILL = "#ffffff"
 ENCODER_FILL = "#f2f1ee"
 TERM_FILL = "#f7f3ea"
@@ -76,7 +78,7 @@ PAD_X, PAD_TOP = 1.0, 0.9
 def load_facts():
     cfg = json.load(open(CONFIG))
     gam = json.load(open(GAMMA))
-    cal = np.load(CALIBRATOR)
+    cal = np.load(CALIBRATOR)    # the results table's fit, inside the RAISG border
     spec = json.load(open(DRIVER_SPEC))
     dec = cfg["decoder_config"]
     feats = cfg["input_features"]

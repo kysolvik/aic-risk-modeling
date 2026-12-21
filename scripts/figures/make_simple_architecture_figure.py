@@ -1,12 +1,14 @@
-"""Talk slide: a deliberately simple Factored Fusion diagram (11 x 4 in).
+"""A deliberately simple Factored Fusion diagram (11 x 4 in), for the talk and the paper.
 
 inputs -> encoders -> four logit terms, fine to coarse (ignition / spread / regional intensity /
-year) -> sum. Head ops follow the operational model (the paper model's spread conv is 9 x 9; its
-year regression uses SOI + previous-year burn instead of Nino 4). For the detailed version see
+year) -> sum. --model operational (default, the 2027 model): 17 x 17 spread conv, year term from Nino 4.
+--model paper (the evaluated model): 9 x 9, year term from SOI + last year's burned area. For the detailed version see
 make_architecture_figure.py / make_operational_architecture_figure.py.
-Usage: make_simple_architecture_figure.py [--out_png PATH]"""
+A *_talk.png output keeps the talk's coloured inputs and term names (Ignition, Spread).
+Usage: make_simple_architecture_figure.py [--model paper] [--out_png PATH]"""
 
 import argparse
+import os
 
 from make_architecture_figure import ARROW, ENCODER_FILL, INPUT_FILL
 from style import INK_PRIMARY, SURFACE, save_figure
@@ -29,10 +31,12 @@ INPUTS = [  # (title, body); the first four feed the encoders, the last goes to 
 ]
 TERMS = [  # fine to coarse; the climate indices feed the last two
     ("Ignition", "Per-pixel MLP"),
-    ("Spread", "17×17 conv"),
+    ("Spread", "17×17 conv, center-masked"),
     ("Regional Intensity", "32×32 pool"),
     ("Year", "Basin-wide regression\nfrom Niño 4 index"),
 ]
+PAPER_TERMS = [TERMS[0], ("Spread", "9×9 conv, center-masked"), TERMS[2],
+               ("Year", "Basin-wide regression from\nSOI + last year's burned area")]
 
 
 def rich_text(ax, x, y, parts, fontsize, ha="left"):
@@ -75,7 +79,13 @@ def arrow(ax, pts):
                                 shrinkA=0, shrinkB=0, mutation_scale=13))
 
 
-def draw(ax):
+PAPER_NAMES = {"Ignition": "Pixel History", "Spread": "Nearby Effects"}
+
+
+def draw(ax, terms=TERMS, talk=True):
+    """talk: coloured input names and the talk's term names; else black inputs and PAPER_NAMES."""
+    if not talk:
+        terms = [(PAPER_NAMES.get(t, t), b) for t, b in terms]
     from matplotlib.patches import Circle
     top, bottom, gap = 35.4, 0.6, 1.2
     hdr_y = 38.4
@@ -90,6 +100,8 @@ def draw(ax):
     in_y = []
     for i, (t, b) in enumerate(INPUTS):
         y1 = top - i * (bh + gap)
+        if not talk and not isinstance(t, str):
+            t = "".join(word for word, _ in t)
         box(ax, 0.5, y1 - bh, 27.5, y1, t, b, INPUT_FILL)
         in_y.append(y1 - bh / 2)
 
@@ -106,10 +118,10 @@ def draw(ax):
         arrow(ax, [(27.5, y), (enc[0], y)])
 
     # Terms
-    m = len(TERMS)
+    m = len(terms)
     th = (top - bottom - gap * (m - 1)) / m
     term_y = []
-    for i, (t, b) in enumerate(TERMS):
+    for i, (t, b) in enumerate(terms):
         y1 = top - i * (th + gap)
         box(ax, 55.0, y1 - th, 81.0, y1, t, b, TERM_FILLS[i])
         term_y.append(y1 - th / 2)
@@ -144,6 +156,7 @@ def draw(ax):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out_png", default="out/figures/fig_architecture_simple_talk.png")
+    ap.add_argument("--model", choices=["operational", "paper"], default="operational")
     ap.add_argument("--dpi", type=int, default=DPI, help="PNG resolution (poster: 600)")
     a = ap.parse_args()
     import matplotlib
@@ -155,7 +168,8 @@ def main():
     ax.set_ylim(0, H)
     ax.set_aspect("equal")
     ax.axis("off")
-    draw(ax)
+    draw(ax, PAPER_TERMS if a.model == "paper" else TERMS,
+         talk=os.path.splitext(a.out_png)[0].endswith("_talk"))
     save_figure(fig, a.out_png, "simple_arch", dpi=a.dpi)
     plt.close(fig)
 

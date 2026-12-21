@@ -4,18 +4,47 @@ import os
 
 INK_PRIMARY = "#0b0b0b"
 INK_SECONDARY = "#52514e"
-SURFACE = "#fcfcfb"
+SURFACE = "white"            # page background: pure white, never tinted
 GRID = "#e4e3de"
-OUTSIDE = "#f2f1ee"          # map background outside the basin
+OUTSIDE = "white"            # map background outside the basin; use panel_box() to frame the panel
+SHADE = "#f2f1ee"            # grey that means something: land on context maps, forecast-year bands
 RISK_CMAP = "YlOrRd"
+MAP_BLOCK = 11               # map cell in 463 m pixels: 11 = 5.1 km, the standard for every map
 DIFF_CMAP = ["#0072b2", "#f7f7f7", "#d55e00"]   # below -> zero -> above
 
 SHP = "../data/Limites_RAISG_2025/Lim_Raisg.shp"
+BIOGEO_SHP = "../data/Limites_RAISG_2025/Lim_Biogeografico.shp"    # Amazon biome (biogeographic limit)
 CALIBRATOR = "out/cv/calibrator_platt_cv2018_2023.npz"
 LABEL_DIR = "out/label_mosaics_v3p_union4"
 TI_SHP = "../data/terras_indigenas/Tis_junho2026/Tis_TerritoriosIndigenas.shp"    # RAISG
 BIOME_SHP = "../data/biomes/lm_bioma_250.shp"    # IBGE 1:250k
+ECOREGION_SHP = "../data/ecoregions/Biomes_and_Ecoregions_2017.shp"    # RESOLVE 2017 (updated WWF), CC-BY 4.0
 TI_COLOR = "#6a3d9a"    # purple: distinct from both the risk and difference colormaps
+
+
+def use_arial():
+    """Arial for all text (house font for every figure); fonttype 42 keeps PDF text editable."""
+    import matplotlib
+    matplotlib.rcParams.update({"font.family": "Arial", "pdf.fonttype": 42})
+
+
+use_arial()    # on import, so every figure script gets it
+
+
+def smooth_outline(gdf, d=10_000):
+    """Region outline for drawing only (masks use the exact limit): closed then opened by `d` m, else
+    the biogeographic limit's fjord-like Andean edge prints as a thick smear."""
+    out = gdf[["geometry"]].copy()
+    out["geometry"] = gdf.buffer(d).buffer(-2 * d).buffer(d).simplify(463)
+    return out
+
+
+def panel_box(ax):
+    """Thin frame around a map panel (instead of background shading)."""
+    for sp in ax.spines.values():
+        sp.set_visible(True)
+        sp.set_color(INK_SECONDARY)
+        sp.set_linewidth(0.8)
 
 
 def style_axes(ax, grid_axis="both"):
@@ -52,7 +81,7 @@ def talk_scale(fig, font=1.35, lines=1.5):
 
 
 def talk_ink(fig):
-    """Talk pass: every grey or faded text (labels, ticks, legends, notes) becomes INK_PRIMARY.
+    """Every grey or faded text (labels, ticks, legends, notes) becomes INK_PRIMARY.
     Coloured text (e.g. orange/blue year labels) and white text are left alone."""
     from matplotlib.colors import to_rgba
     from matplotlib.text import Text
@@ -79,10 +108,9 @@ def talk_png(out_png):
 
 
 def save_figure(fig, out_png, tag, tight=False, dpi=300):
-    """Write `out_png` at `dpi` (default 300) plus a matching .pdf. Talk figures (`*_talk.png`) get
-    talk_ink first, so their text is black whichever script drew them."""
-    if os.path.splitext(os.path.basename(out_png))[0].endswith("_talk"):
-        talk_ink(fig)
+    """Write `out_png` at `dpi` (default 300) plus a matching .pdf. Text is black by default:
+    talk_ink turns grey text black whichever script drew it (coloured and white text stay)."""
+    talk_ink(fig)
     kw = {"facecolor": SURFACE}
     if tight:
         kw["bbox_inches"] = "tight"

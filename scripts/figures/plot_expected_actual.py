@@ -5,7 +5,7 @@ import argparse
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from style import GRID, INK_PRIMARY, INK_SECONDARY, SURFACE
+from style import GRID, INK_PRIMARY, INK_SECONDARY, SHP, SURFACE, talk_ink
 
 # Okabe-Ito, matching CHIP_COLORS in make_risk_figure_2024.py
 EXPECTED = "#0072b2"
@@ -28,9 +28,40 @@ def draw_splits(ax, boundaries, labels, start_year, end_year):
                 bbox=dict(facecolor=SURFACE, edgecolor="none", pad=1.5))
 
 
+def table_totals(path):
+    """The paper model's yearly totals (thousand km²) from a platt_totals_region.py CSV: each validation
+    year from the fold that held it out one year ahead (2023: two), 2024-2025 from final_all."""
+    from make_ecoregion_error_figure import CV_RUNS
+    from make_results_table import KKM2_PER_PX, REF
+    t = pd.read_csv(path)
+    t = t[(t.arch == REF) & (t.fold_id == t.year.map(CV_RUNS).fillna("final_all"))]
+    return pd.DataFrame({"year": t.year.to_numpy(), "expected_adj": t.E_platt.to_numpy() * KKM2_PER_PX,
+                         "actual": t.A.to_numpy() * KKM2_PER_PX})
+
+
+def forecast_total(path, platt_csv, shp):
+    """Calibrated total (thousand km²) of an unlabelled final_all forecast inside `shp`, with the table's fit."""
+    import numpy as np
+    import rasterio as rio
+    from aic_risk_modeling.eval.calibration import apply_platt
+    from aic_risk_modeling.eval.chips import basin_mask
+    from make_results_table import KKM2_PER_PX, REF
+    t = pd.read_csv(platt_csv)
+    fit = t[(t.arch == REF) & (t.stage == "final")].iloc[0]
+    with rio.open(path) as s:
+        inside, _ = basin_mask(shp, s.crs, s.transform, s.shape)
+        q = np.clip(s.read(1)[inside], 0, 1)
+    return float(apply_platt(q, fit["a"], fit["b"]).sum(dtype=np.float64)) * KKM2_PER_PX
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--csv", default="out/expected_actual.csv")
+    parser.add_argument("--platt_csv", default=None,
+                        help="instead of --csv: results-table totals (platt_totals_region.py), in km²")
+    parser.add_argument("--forecast", default=None, metavar="YEAR=TIF",
+                        help="with --platt_csv: add an unlabelled year's final_all forecast")
+    parser.add_argument("--shp", default=SHP, help="--forecast: region outline, must match --platt_csv")
     parser.add_argument("--out", default="out/expected_actual_plot.png")
     parser.add_argument("--start-year", type=int, default=2013)
     parser.add_argument("--end-year", type=int, default=2026)
@@ -47,7 +78,14 @@ def main():
                         help="upper y-limit")
     args = parser.parse_args()
 
-    df = pd.read_csv(args.csv)
+    df = table_totals(args.platt_csv) if args.platt_csv else pd.read_csv(args.csv)
+    if args.forecast:
+        if not args.platt_csv:
+            parser.error("--forecast needs --platt_csv")
+        year, _, path = args.forecast.partition("=")
+        df.loc[len(df)] = {"year": int(year), "actual": float("nan"),
+                           "expected_adj": forecast_total(path, args.platt_csv, args.shp)}
+        df = df.astype({"year": int})
     df = df[(df["year"] >= args.start_year) & (df["year"] <= args.end_year)]
     df = df.sort_values("year")
 
@@ -82,7 +120,7 @@ def main():
     draw_splits(ax, boundaries, region_labels, args.start_year, args.end_year)
 
     ax.set_xlabel("Year", fontsize=11.5, color=INK_SECONDARY)
-    ax.set_ylabel("Burned Pixels", fontsize=11.5, color=INK_SECONDARY)
+    ax.set_ylabel("Fire-Affected Area (Thousand km²)" if args.platt_csv else "Burned Pixels", fontsize=11.5, color=INK_SECONDARY)
     ax.set_xticks(df["year"])
     ax.set_xlim(args.start_year - 0.5, args.end_year + 0.5)
     if args.ymax:
@@ -126,7 +164,10 @@ def main():
                      fontsize=10, color=INK_SECONDARY)
 
     fig.tight_layout()
+    talk_ink(fig)    # black text
     fig.savefig(args.out, dpi=args.dpi, facecolor=SURFACE)
+    fig.savefig(args.out.rsplit(".", 1)[0] + ".pdf", facecolor=SURFACE)
+    print(df.round(1).to_string(index=False))
     print(f"Wrote {args.out}")
     print(f"Spearman rho (Exp vs Act): {rho_all:.3f}")
 

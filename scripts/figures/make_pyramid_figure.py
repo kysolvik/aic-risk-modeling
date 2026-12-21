@@ -1,19 +1,22 @@
 """Fig 3: PR-AUC across the spatial pyramid (1 px to 128 px blocks) for the v3p CV archs + free baselines.
 
 All series are scored on one fold's eval-year chips; a block is positive if any pixel burned.
+--shp scores the preds_out.tif mosaics inside an outline instead (bare flag = the full region, RAISG
+border): block means use only the pixels inside, and blocks less than half inside are dropped.
 Compare models at a fixed scale: block prevalence (and PR-AUC) rises with block size.
 Usage: make_pyramid_figure.py [--score_pool mean|max] [--from_csv CSV]
        [--add_model NAME=ARCH ...] [--show NAME ...] [--talk --highlight NAME ...]"""
 
 import argparse
 import csv
+import multiprocessing as mp
 import os
 
 import numpy as np
 
-from aic_risk_modeling.eval.chips import chip_pairs, read_window
-from aic_risk_modeling.eval.metrics import best_f1, best_kappa, binary_metrics
-from style import INK_SECONDARY, SURFACE, save_figure, style_axes
+from aic_risk_modeling.eval.chips import basin_mask, chip_pairs, read_window
+from aic_risk_modeling.eval.metrics import best_f1, best_kappa, binary_metrics, pr_auc, roc_auc
+from style import INK_SECONDARY, SHP, SURFACE, save_figure, style_axes
 
 DEFAULT_BLOCKS = [1, 2, 4, 8, 16, 32, 64, 128]
 KM_PER_PIXEL = 0.463312716528
@@ -154,6 +157,44 @@ def baseline_levels(spec, kind, label_dir, clim_path, blocks, score_pool):
             h.close()
 
 
+REGION = {}    # inside mask, labels, blocks: shared with forked workers
+
+
+def _region_levels(paths):
+    """PR-AUC / ROC-AUC per block size for one series ({year: score raster}), years pooled."""
+    import rasterio as rio
+    inside, labels, blocks = REGION["inside"], REGION["labels"], REGION["blocks"]
+    scores = {}
+    for y, path in paths.items():
+        with rio.open(path) as s:
+            if s.shape != inside.shape or not s.transform.almost_equals(REGION["transform"], precision=0.1):
+                raise ValueError(f"{path} is not on the label grid")
+            scores[y] = np.where(inside, s.read(1), 0).astype(np.float32)
+        if REGION["binary"] in path:    # last year's labels
+            scores[y] = (scores[y] > 0).astype(np.float32)
+    levels = []
+    for b in blocks:
+        share = _block_mean_pool(inside, b)
+        keep = share >= 0.5
+        q = np.concatenate([_block_mean_pool(scores[y], b)[keep] / share[keep] for y in paths])
+        t = np.concatenate([_block_max_pool(labels[y], b)[keep] for y in paths])
+        levels.append({"block": b, "n_blocks": int(t.size), "prevalence": float(t.mean()),
+                       "pr_auc": pr_auc(t, q), "roc_auc": roc_auc(t, q)})
+    return levels
+
+
+def score_region(named_paths, inside, label_dir, years, blocks, transform, workers):
+    """[{name, levels}] for {name: {year: raster}} over the pixels of `inside`. The mosaics start on a
+    chip corner, so blocks up to 128 px match the chip blocks."""
+    import rasterio as rio
+    labels = {y: (rio.open(os.path.join(label_dir, f"label_{y}.tif")).read(1) > 0) & inside for y in years}
+    REGION.update(inside=inside, labels=labels, blocks=blocks, transform=transform,
+                  binary=os.path.join(label_dir, "label_"))
+    with mp.get_context("fork").Pool(workers) as pool:
+        res = pool.map(_region_levels, list(named_paths.values()), chunksize=1)
+    return [{"name": n, "levels": lv} for n, lv in zip(named_paths, res)]
+
+
 def write_csv(rows, path):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     cols = ["model", "block", "km", "n_blocks", "prevalence", "pr_auc", "roc_auc",
@@ -163,7 +204,7 @@ def write_csv(rows, path):
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         for r in rows:
-            w.writerow({c: r[c] for c in cols})
+            w.writerow({c: r.get(c, "") for c in cols})    # --shp skips kappa / F1
     print(f"[pyramid] wrote {path}")
 
 
@@ -210,7 +251,7 @@ def plot(series, blocks, out_png):
         ax.set_xticks(xs)
         ax.set_xticklabels([f"{b}\n{b * KM_PER_PIXEL:.3g} km" for b in blocks],
                            fontsize=8.5, color=INK_SECONDARY)
-        ax.set_xlabel("Block size (pixels per side / km)", fontsize=10.5,
+        ax.set_xlabel("Block Size (Pixels per Side / km)", fontsize=10.5,
                       color=INK_SECONDARY)
         ax.set_ylabel(ylabel, fontsize=11.5, color=INK_SECONDARY)
         ax.tick_params(colors=INK_SECONDARY, labelsize=8.5, length=0)
@@ -328,7 +369,7 @@ def load_from_csv(path):
         by[name].append({"block": int(r["block"]),
                          "pr_auc": float(r["pr_auc"]),
                          "roc_auc": float(r["roc_auc"]),
-                         "kappa": float(r["kappa"]),
+                         "kappa": float(r["kappa"] or "nan"),
                          "prevalence": float(r["prevalence"])})
     blocks = sorted({lvl["block"] for rows in by.values() for lvl in rows})
     series = [{"name": n, "levels": sorted(by[n], key=lambda d: d["block"])}
@@ -363,6 +404,8 @@ def main():
     ap.add_argument("--clim_years", default="2013-2021",
                     help="the fold's train years (climatology)")
     ap.add_argument("--blocks", default=None)
+    ap.add_argument("--shp", nargs="?", const=SHP, default=None, help="score inside this outline, from mosaics")
+    ap.add_argument("--workers", type=int, default=3, help="--shp: about 3 GB each")
     ap.add_argument("--score_pool", choices=["mean", "max"], default="mean",
                     help="block pooling of every series' score")
     ap.add_argument("--from_csv", default=None,
@@ -440,6 +483,22 @@ def main():
     clim = build_climatology(
         args.label_dir, clim_years,
         os.path.join(args.label_dir, f"climatology_{clim_years[0]}_{clim_years[-1]}.tif"))
+
+    if args.shp:
+        import rasterio as rio
+        with rio.open(os.path.join(args.label_dir, f"label_{years[0]}.tif")) as s:
+            crs, tr, shape = s.crs, s.transform, s.shape
+        inside, _ = basin_mask(args.shp, crs, tr, shape)
+        paths = {name: {y: os.path.join(args.preds_root, arch, args.fold, str(y), "preds_out.tif") for y in years}
+                 for name, arch, *_ in MODELS}
+        paths["Burn frequency"] = {y: clim for y in years}
+        paths["Last-year burn"] = {y: os.path.join(args.label_dir, f"label_{y - 1}.tif") for y in years}
+        series = score_region(paths, inside, args.label_dir, years, blocks, tr, args.workers)
+        write_csv([{"model": s["name"], "km": round(lv["block"] * KM_PER_PIXEL, 3), **lv}
+                   for s in series for lv in s["levels"]], out_csv)
+        _append_random(series)
+        plot(series, blocks, out_png)
+        return
 
     def inventory(arch):
         return [(os.path.join(args.preds_root, arch, args.fold, str(y), "chips"), y)

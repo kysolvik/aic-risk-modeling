@@ -13,13 +13,13 @@ import numpy as np
 
 from aic_risk_modeling.eval.calibration import inflate, load_calibrator
 from aic_risk_modeling.eval.chips import basin_mask, block_nanmean
-from style import (CALIBRATOR, GRID, INK_PRIMARY, INK_SECONDARY, OUTSIDE, SHP, SURFACE,
+from style import (CALIBRATOR, GRID, INK_PRIMARY, INK_SECONDARY, LABEL_DIR, MAP_BLOCK, OUTSIDE, SHP, SURFACE,
                    save_figure)
 
 ATTR_ROOT = "out/cv/attr/factored_v3p_union4_monthlyattn_wide_yeargain/final_all"
 CACHE = "out/figures/fig_shapley_drivers_cache.npz"
 POS_WEIGHT = 10.0
-BLOCK = 8
+OLD_BLOCK = 8    # cell size (pixels) of caches saved without a `block` key
 # (band description, label, colour): Okabe-Ito, palette validated all-pairs for CVD.
 GROUPS = [
     ("shapley_human", "Human (incl. Fire History)", "#0072b2"),
@@ -32,6 +32,14 @@ GROUPS = [
 LOW_RISK = "#d9d8d3"
 CLASS_EDGES = [0.0, 0.01, 0.05, 0.20, 1.01]
 CLASS_LABELS = ["< 1%", "1–5%", "5–20%", "≥ 20%"]
+
+
+def outline(shp):
+    """Region outline in the grid CRS, for drawing from a cache whose mosaics are no longer local."""
+    import geopandas as gpd
+    import rasterio as rio
+    with rio.open(f"{LABEL_DIR}/label_2022.tif") as s:
+        return gpd.read_file(shp).to_crs(s.crs)
 
 
 def cached_groups(data):
@@ -52,13 +60,13 @@ def year_summary(path, cal, inside, groups):
         cls = np.digitize(risk, CLASS_EDGES) - 1
         valid = inside & (cls >= 0) & (cls < len(CLASS_LABELS))
         cls_share = np.bincount(cls[valid], minlength=len(CLASS_LABELS)) / valid.sum()
-        blocks = [block_nanmean(risk, BLOCK)]
+        blocks = [block_nanmean(risk, MAP_BLOCK)]
         cls_mean = np.zeros((len(groups), len(CLASS_LABELS)))
         for gi, bi in enumerate(idx):
             v = s.read(bi).astype(np.float64)
             cls_mean[gi] = (np.bincount(cls[valid], weights=v[valid], minlength=len(CLASS_LABELS))
                             / np.bincount(cls[valid], minlength=len(CLASS_LABELS)))
-            blocks.append(block_nanmean(np.where(inside, v, np.nan), BLOCK))
+            blocks.append(block_nanmean(np.where(inside, v, np.nan), MAP_BLOCK))
             del v
     return np.stack(blocks).astype(np.float32), cls_mean, cls_share
 
@@ -72,7 +80,7 @@ def compute(years, attr_root, calibrator, shp):
         tr, crs, shape = s.transform, s.crs, s.shape
         groups = [g for g in GROUPS if g[0] in s.descriptions]
     inside, gdf = basin_mask(shp, crs, tr, shape)
-    out = {"years": np.array(years), "transform": np.array(tr)[:6],
+    out = {"years": np.array(years), "transform": np.array(tr)[:6], "block": np.array(MAP_BLOCK),
            "groups": np.array([g[0] for g in groups])}
     for y in years:
         path = os.path.join(attr_root, str(y), "attr_shap.tif")
@@ -122,6 +130,7 @@ def plot(data, gdf, years, threshold, out_png):
 
     groups = cached_groups(data)
     tr = data["transform"]
+    BLOCK = int(data.get("block", OLD_BLOCK))
     a, c, e, f = tr[0], tr[2], tr[4], tr[5]
     n = len(years)
     fig = plt.figure(figsize=(4.3 * n, 8.4), facecolor=SURFACE)
@@ -144,8 +153,7 @@ def plot(data, gdf, years, threshold, out_png):
         ax.set_xlim(minx, maxx)
         ax.set_ylim(miny, maxy)
         ax.set_aspect("equal")
-        ax.set_xticks([])
-        ax.set_yticks([])
+        ax.set(xticks=[], yticks=[], xlabel="", ylabel="")
         for s in ax.spines.values():
             s.set_color(GRID)
         ax.text(0.0, 1.015, letters[j], transform=ax.transAxes, ha="left", va="bottom",
@@ -211,13 +219,10 @@ def main():
     a = ap.parse_args()
 
     if a.from_cache:
-        import geopandas as gpd
-        import rasterio as rio
         data = dict(np.load(a.cache))
         if list(data["years"]) != a.years:
             raise ValueError(f"cache has years {list(data['years'])}, asked for {a.years}")
-        with rio.open(os.path.join(a.attr_root, str(a.years[0]), "attr_shap.tif")) as s:
-            gdf = gpd.read_file(a.shp).to_crs(s.crs)
+        gdf = outline(a.shp)
     else:
         data, gdf = compute(a.years, a.attr_root, a.calibrator, a.shp)
         os.makedirs(os.path.dirname(a.cache), exist_ok=True)
