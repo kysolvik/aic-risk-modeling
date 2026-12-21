@@ -1,7 +1,8 @@
 """Fig 4: one year's calibrated fire risk as 3 panels (map, per-chip scatter, example chips) or a 2x2.
 
 Defaults: yeargain final_all on 2024 with the frozen Platt calibrator; everything is on one
-scale, expected burned pixels per chip.
+scale, expected burned pixels per chip. Chips on the --shp border count only their pixels inside it, and
+chips fully outside are dropped.
 Usage: make_risk_figure_2024.py [--layout 3panel|2x2|2panel|2panel_v] [--from_csv CSV]"""
 
 import argparse
@@ -11,9 +12,9 @@ import numpy as np
 import pandas as pd
 
 from aic_risk_modeling.eval.calibration import load_calibrator, to_prob
-from aic_risk_modeling.eval.chips import basin_mask, chip_pairs, read_window
+from aic_risk_modeling.eval.chips import basin_mask, block_nanmean, chip_pairs, read_window
 from aic_risk_modeling.eval.metrics import fit_stats
-from style import (CALIBRATOR, INK_PRIMARY, INK_SECONDARY, LABEL_DIR, RISK_CMAP, SHP,
+from style import (CALIBRATOR, INK_PRIMARY, INK_SECONDARY, LABEL_DIR, MAP_BLOCK, OUTSIDE, RISK_CMAP, SHP,
                    SURFACE, save_figure, style_axes)
 
 POINT = "#2a78d6"
@@ -28,14 +29,16 @@ ERROR_CMAP = ["#0072b2", "#f7f7f7", "#d55e00"]
 ERROR_NEUTRAL = "#dedcd6"
 
 
-def per_chip_table(chip_dir, clim_path, prev_label_path, pos_weight, level=1.0, cal=None):
-    """One row per chip: id, geographic bounds, actual + 3 expected burned-pixel counts."""
+def per_chip_table(chip_dir, clim_path, prev_label_path, pos_weight, level=1.0, cal=None, shp=SHP):
+    """One row per chip: id, geographic bounds, share inside `shp`, and actual + 3 expected
+    burned-pixel counts over the pixels inside."""
     import rasterio as rio
 
     pairs = chip_pairs(chip_dir)
     rows = []
     clim = rio.open(clim_path)
     prev = rio.open(prev_label_path)
+    region, _ = basin_mask(shp, prev.crs, prev.transform, prev.shape)
     try:
         for i, (out_path, mask_path) in enumerate(pairs):
             chip_id = os.path.basename(out_path)[len("out_"):-len(".tif")]
@@ -44,14 +47,21 @@ def per_chip_table(chip_dir, clim_path, prev_label_path, pos_weight, level=1.0, 
             with rio.open(mask_path) as m:
                 lab = m.read(1) > 0
                 b = m.bounds
-            exp_factored = float(to_prob(q, pos_weight, level, cal).sum())
-            actual = float(lab.sum())
-            exp_clim = _window_sum(clim, b, lab.shape, binarize=False)
-            exp_lastyear = _window_sum(prev, b, lab.shape, binarize=True)
+            t, (h, w) = prev.transform, lab.shape
+            r0, c0 = round((b.top - t.f) / t.e), round((b.left - t.c) / t.a)
+            ins = region[r0:r0 + h, c0:c0 + w]
+            if ins.shape != lab.shape:
+                raise ValueError(f"{mask_path} is not on the label grid")
+            if not ins.any():
+                continue
+            exp_factored = float(to_prob(q, pos_weight, level, cal)[ins].sum())
+            actual = float(lab[ins].sum())
+            exp_clim = _window_sum(clim, b, ins, binarize=False)
+            exp_lastyear = _window_sum(prev, b, ins, binarize=True)
             rows.append(dict(
                 chip_id=chip_id, left=b.left, bottom=b.bottom, right=b.right,
                 top=b.top, lon=(b.left + b.right) / 2, lat=(b.bottom + b.top) / 2,
-                actual=actual, exp_factored=exp_factored, exp_clim=exp_clim,
+                inside_frac=float(ins.mean()), actual=actual, exp_factored=exp_factored, exp_clim=exp_clim,
                 exp_lastyear=exp_lastyear, out_path=out_path, mask_path=mask_path))
             if (i + 1) % 300 == 0:
                 print(f"  ...{i + 1}/{len(pairs)} chips", flush=True)
@@ -61,13 +71,13 @@ def per_chip_table(chip_dir, clim_path, prev_label_path, pos_weight, level=1.0, 
     return pd.DataFrame(rows)
 
 
-def _window_sum(src, bounds, chip_shape, binarize):
-    v = read_window(src, bounds, chip_shape).astype(np.float64)
+def _window_sum(src, bounds, inside, binarize):
+    v = read_window(src, bounds, inside.shape).astype(np.float64)[inside]
     return float((v > 0).sum() if binarize else v.sum())
 
 
 def add_interior_flag(df):
-    """Flag chips whose 8 grid neighbours all exist (not on the basin edge)."""
+    """Flag chips fully inside the region whose 8 grid neighbours all exist (not on the basin edge)."""
     step = float(np.median(df["right"] - df["left"]))
     ix = np.rint(df["lon"] / step).astype(int)
     iy = np.rint(df["lat"] / step).astype(int)
@@ -75,6 +85,8 @@ def add_interior_flag(df):
     df["interior"] = [all((i + di, j + dj) in present
                           for di in (-1, 0, 1) for dj in (-1, 0, 1) if (di, dj) != (0, 0))
                       for i, j in zip(ix, iy)]
+    if "inside_frac" in df:    # older CSVs count whole chips
+        df["interior"] &= df["inside_frac"] == 1
     return df
 
 
@@ -103,27 +115,19 @@ def select_chips(df, min_actual_pct, cap):
     return picks
 
 
-def read_basin_map(map_path, shp_path, target_width, pos_weight, level=1.0, cal=None):
-    """Decimated calibrated risk map masked to the basin -> (arr, extent, vmax)."""
+def read_basin_map(map_path, shp_path, block, pos_weight, level=1.0, cal=None):
+    """Calibrated risk inside the basin, averaged over block x block pixels -> (arr, extent, vmax, gdf)."""
     import rasterio as rio
-    from rasterio.enums import Resampling
-    from rasterio.transform import from_bounds as tr_from_bounds
 
     with rio.open(map_path) as s:
-        scale = target_width / s.width
-        h, w = int(round(s.height * scale)), target_width
-        q = s.read(1, out_shape=(h, w), resampling=Resampling.average).astype(np.float64)
-        b = s.bounds
-        crs = s.crs
-    arr = to_prob(np.clip(q, 0.0, 1.0), pos_weight, level, cal)
-
-    tr = tr_from_bounds(b.left, b.bottom, b.right, b.top, w, h)
-    inside, gdf = basin_mask(shp_path, crs, tr, (h, w))
-    arr = np.where(inside, arr, np.nan)
-
-    vmax = float(np.nanpercentile(arr, 98))
-    extent = [b.left, b.right, b.bottom, b.top]
-    return arr, extent, vmax, gdf
+        q, tr, crs = s.read(1), s.transform, s.crs
+    inside, gdf = basin_mask(shp_path, crs, tr, q.shape)
+    prob = np.full(q.shape, np.nan, np.float32)
+    prob[inside] = to_prob(np.clip(q[inside].astype(np.float64), 0.0, 1.0), pos_weight, level, cal)
+    arr = block_nanmean(prob, block)
+    h, w = arr.shape
+    extent = [tr.c, tr.c + w * block * tr.a, tr.f + h * block * tr.e, tr.f]
+    return arr, extent, float(np.nanpercentile(arr, 98)), gdf
 
 
 def read_crop(out_path, mask_path, pos_weight, level=1.0, cal=None):
@@ -143,7 +147,7 @@ def draw_error_map(ax, df, gdf, cmap, norm, picks):
     from matplotlib.cm import ScalarMappable
     from matplotlib.patches import Rectangle
 
-    ax.set_facecolor("#f2f1ee")
+    ax.set_facecolor(OUTSIDE)
     for _, r in df.iterrows():
         if bool(r["err_active"]) and np.isfinite(r["err_value"]):
             fc = cmap(norm(float(r["err_value"])))
@@ -208,7 +212,7 @@ def build_figure(df, picks, cap, map_arr, map_extent, vmax, gdf, pos_weight, out
 
     # ---- Panel A: basin risk map + colorbar (top-left) ---------------------
     ax_map = fig.add_axes(map_rect(BX0, XM))
-    ax_map.set_facecolor("#f2f1ee")
+    ax_map.set_facecolor(OUTSIDE)
     im = ax_map.imshow(map_arr, extent=map_extent, origin="upper", cmap=RISK_CMAP,
                        vmin=0, vmax=vmax, interpolation="nearest")
     gdf.boundary.plot(ax=ax_map, color=INK_SECONDARY, linewidth=0.7, zorder=3)
@@ -234,7 +238,7 @@ def build_figure(df, picks, cap, map_arr, map_extent, vmax, gdf, pos_weight, out
     ax_map.set_ylim(miny, maxy)
     cax_a = fig.add_axes(cbar_rect(BX0, XM))
     cb = fig.colorbar(im, cax=cax_a, orientation="horizontal", extend="max")
-    cb.set_label("Predicted burned area (%)", fontsize=10,
+    cb.set_label("Predicted Burned Area (%)", fontsize=10,
                  color=INK_SECONDARY)
     cb.ax.tick_params(labelsize=9, colors=INK_SECONDARY)
     cb.formatter = FuncFormatter(lambda v, _: f"{v * 100:.0f}")
@@ -275,8 +279,8 @@ def build_figure(df, picks, cap, map_arr, map_extent, vmax, gdf, pos_weight, out
     ax_c.set_aspect("equal")
     ax_c.set_anchor("N")
     ax_c.tick_params(colors=INK_SECONDARY, labelsize=9.5, length=0)
-    ax_c.set_xlabel("Expected burned pixels", fontsize=11.5, color=INK_SECONDARY)
-    ax_c.set_ylabel("Actual burned pixels", fontsize=11.5, color=INK_SECONDARY)
+    ax_c.set_xlabel("Expected Burned Pixels", fontsize=11.5, color=INK_SECONDARY)
+    ax_c.set_ylabel("Actual Burned Pixels", fontsize=11.5, color=INK_SECONDARY)
 
     # ---- Panel D: chips as rows (under/well/over) x [Predicted, Actual] -----
     burn_cmap = ListedColormap(BURN_CMAP)
@@ -287,7 +291,7 @@ def build_figure(df, picks, cap, map_arr, map_extent, vmax, gdf, pos_weight, out
     col_slot = (d_right - d_left) / 2.0
     row_slot = (d_top - d_bottom) / 3.0
     gx, gy = 0.008, 0.012  # inner gap so squares don't touch
-    col_names = ["Predicted risk", "Actual burn"]
+    col_names = ["Predicted Risk", "Actual Burn"]
     for drow, key in enumerate(CHIP_ORDER):
         r = picks[key]
         c = CHIP_COLORS[key]
@@ -354,7 +358,7 @@ def build_figure_3panel(df, picks, cap, map_arr, map_extent, vmax, gdf, pos_weig
     # ---- Panel A: basin map + vertical colorbar (top-left) -----------------
     ax_map = fig.add_axes([BX0 + 0.022, YB + 0.022, (XB - 0.105) - (BX0 + 0.022),
                            BY1 - (YB + 0.022) - 0.030])
-    ax_map.set_facecolor("#f2f1ee")
+    ax_map.set_facecolor(OUTSIDE)
     im = ax_map.imshow(map_arr, extent=map_extent, origin="upper", cmap=RISK_CMAP,
                        vmin=0, vmax=vmax, interpolation="nearest")
     gdf.boundary.plot(ax=ax_map, color=INK_SECONDARY, linewidth=0.7, zorder=3)
@@ -380,7 +384,7 @@ def build_figure_3panel(df, picks, cap, map_arr, map_extent, vmax, gdf, pos_weig
     ax_map.set_ylim(miny, maxy)
     cax = fig.add_axes([XB - 0.082, YB + 0.070, 0.015, 0.28])
     cb = fig.colorbar(im, cax=cax, extend="max")
-    cb.set_label("Predicted burned area (%)", fontsize=10, color=INK_SECONDARY)
+    cb.set_label("Predicted Burned Area (%)", fontsize=10, color=INK_SECONDARY)
     cb.ax.tick_params(labelsize=9, colors=INK_SECONDARY)
     cb.formatter = FuncFormatter(lambda v, _: f"{v * 100:.0f}")
     cb.update_ticks()
@@ -406,8 +410,8 @@ def build_figure_3panel(df, picks, cap, map_arr, map_extent, vmax, gdf, pos_weig
     ax_b.set_aspect("equal")
     ax_b.set_anchor("N")
     ax_b.tick_params(colors=INK_SECONDARY, labelsize=9.5, length=0)
-    ax_b.set_xlabel("Expected burned pixels", fontsize=11.5, color=INK_SECONDARY)
-    ax_b.set_ylabel("Actual burned pixels", fontsize=11.5, color=INK_SECONDARY)
+    ax_b.set_xlabel("Expected Burned Pixels", fontsize=11.5, color=INK_SECONDARY)
+    ax_b.set_ylabel("Actual Burned Pixels", fontsize=11.5, color=INK_SECONDARY)
 
     # ---- Panel C: 2 rows (predicted / actual) x 3 cols (chips) -------------
     burn_cmap = ListedColormap(BURN_CMAP)
@@ -439,8 +443,8 @@ def build_figure_3panel(df, picks, cap, map_arr, map_extent, vmax, gdf, pos_weig
         axes_col[0].set_title(f"{CHIP_LABELS[key]}   (Expected {r['exp_factored']:.0f} · "
                               f"Actual {r['actual']:.0f})", fontsize=11.5, color=c, pad=5)
         if ccol == 0:
-            axes_col[0].set_ylabel("Predicted risk", fontsize=11.5, color=INK_SECONDARY)
-            axes_col[1].set_ylabel("Actual burn", fontsize=11.5, color=INK_SECONDARY)
+            axes_col[0].set_ylabel("Predicted Risk", fontsize=11.5, color=INK_SECONDARY)
+            axes_col[1].set_ylabel("Actual Burn", fontsize=11.5, color=INK_SECONDARY)
 
     fig.add_artist(Rectangle((BX0, BY0), BX1 - BX0, BY1 - BY0,
                              transform=fig.transFigure, fill=False,
@@ -565,7 +569,7 @@ def build_figure_2panel(df, picks, cap, map_arr, map_extent, vmax, gdf, out_png,
                                "diff", [ERROR_CMAP[0], ERROR_NEUTRAL, ERROR_CMAP[2]]),
                            vmin=-dlim, vmax=dlim, interpolation="nearest")
     else:
-        ax_map.set_facecolor("#f2f1ee")
+        ax_map.set_facecolor(OUTSIDE)
         im = ax_map.imshow(map_arr, extent=map_extent, origin="upper", cmap=RISK_CMAP,
                            vmin=0, vmax=vmax, interpolation="nearest")
     gdf.boundary.plot(ax=ax_map, color=INK_SECONDARY, linewidth=0.8, zorder=3)
@@ -789,8 +793,7 @@ def main():
                     help="min actual-burn percentile for example chips")
     ap.add_argument("--map-vmax", type=float, default=None,
                     help="risk colour max; default 98th percentile")
-    ap.add_argument("--map-width", type=int, default=1600,
-                    help="decimated width of the panel-A map")
+    ap.add_argument("--map-block", type=int, default=MAP_BLOCK, help="map cell in 463 m pixels (11 = 5.1 km)")
     ap.add_argument("--out_csv", default=None,
                     help="default out/figures/fig_tiles_<year>_per_chip.csv")
     ap.add_argument("--out_png", default=None, help="default out/figures/fig_tiles_<year>.png")
@@ -840,7 +843,7 @@ def main():
     else:
         print("[figure] building per-chip table...", flush=True)
         df = per_chip_table(args.chip_dir, args.climatology, prev_label, args.pos_weight,
-                            args.level_factor, cal)
+                            args.level_factor, cal, args.shp)
         add_interior_flag(df)
         os.makedirs(os.path.dirname(os.path.abspath(args.out_csv)), exist_ok=True)
         df.drop(columns=["out_path", "mask_path"]).to_csv(args.out_csv, index=False)
@@ -865,7 +868,7 @@ def main():
 
     print("[figure] reading basin map...", flush=True)
     map_arr, extent, vmax, gdf = read_basin_map(
-        args.map, args.shp, args.map_width, args.pos_weight, args.level_factor, cal)
+        args.map, args.shp, args.map_block, args.pos_weight, args.level_factor, cal)
     if args.map_vmax is not None:
         vmax = args.map_vmax
     print(f"[figure] map + chip colour max={vmax:.3f}", flush=True)

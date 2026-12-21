@@ -12,7 +12,7 @@ import os
 import numpy as np
 import pandas as pd
 
-from style import (INK_PRIMARY, INK_SECONDARY, SURFACE, save_figure, style_axes, talk_ink, talk_png,
+from style import (INK_PRIMARY, INK_SECONDARY, SHADE, SURFACE, save_figure, style_axes, talk_ink, talk_png,
                    talk_scale)
 
 LINE = "#52514e"
@@ -20,7 +20,6 @@ HIGH = "#d55e00"
 LOW = "#0072b2"
 HIGH_BAND = "#f3d9c6"
 LOW_BAND = "#d3e3ef"
-FCST_BAND = "#efeeea"
 
 INDEX = "soi"
 MONTHS = (10,)
@@ -66,7 +65,7 @@ def _letter(ax, s):
 
 
 def _draw_timelines(a1, a2, years, burn, soi, colors, high, low, fc, all_years, label, when,
-                    bands, talk):
+                    bands, talk, notes=True):
     """Panels A (burned area by year) and B (index by year)."""
 
     for ax in (a1, a2):
@@ -76,15 +75,15 @@ def _draw_timelines(a1, a2, years, burn, soi, colors, high, low, fc, all_years, 
                 ax.axvspan(y - 0.42, y + 0.42, color=HIGH_BAND if y in high else LOW_BAND,
                            linewidth=0, zorder=1)
         if len(fc):
-            ax.axvspan(fc.index.min() - 0.5, fc.index.max() + 0.5, color=FCST_BAND,
-                       linewidth=0, zorder=1)
+            ax.axvspan(fc.index.min() - 0.5, fc.index.max() + 0.5, color=SHADE, linewidth=0,
+                       zorder=1)
 
     a1.plot(years, burn, color=LINE, linewidth=2.0, zorder=3)
     a1.scatter(years, burn, s=34, color=colors, edgecolor=SURFACE, linewidth=0.8, zorder=4)
     a1.set_ylim(0, burn.max() * 1.08)
     a1.set_ylabel("Burned Area\n(Thousand km²)", fontsize=10.5, color=INK_SECONDARY)
     a1.tick_params(labelbottom=False)
-    if len(fc) and not talk:
+    if len(fc) and notes and not talk:
         a1.text((fc.index.min() + fc.index.max()) / 2, 0.04 * burn.max(), "No Burn\nData Yet",
                 ha="center", va="bottom", fontsize=8.5, color=INK_SECONDARY, zorder=5)
 
@@ -103,9 +102,10 @@ def _draw_timelines(a1, a2, years, burn, soi, colors, high, low, fc, all_years, 
 
 
 def plot(t, out_png, label=LABEL, when="Previous Year", bands=True, letters=True, talk=False,
-         scatter_fc=None, poster=False):
+         scatter_fc=None, poster=False, notes=True):
     """bands: shade top/bottom years in A/B; scatter_fc: forecast years drawn in C (None = all);
-    talk: presentation pass (talk_scale, no letters) written to *_talk.png.
+    notes: write the correlation in the scatter and "No Burn Data Yet" over the forecast years;
+    talk: presentation pass (talk_scale, letters A/B) written to *_talk.png.
     poster: talk styling, scatter only, at POSTER_SIZE with POSTER_FONT text -> *_poster.png."""
     import matplotlib
     matplotlib.use("Agg")
@@ -133,7 +133,7 @@ def plot(t, out_png, label=LABEL, when="Previous Year", bands=True, letters=True
         a2 = fig.add_subplot(gs[1, 0], sharex=a1)
         a3 = fig.add_subplot(gs[:, 1])
         _draw_timelines(a1, a2, years, burn, soi, colors, high, low, fc, all_years, label, when,
-                        bands, talk)
+                        bands, talk, notes)
 
     _style(a3, grid_axis="both")
     a3.axvline(0, color=INK_SECONDARY, linewidth=0.8, zorder=2)
@@ -145,10 +145,11 @@ def plot(t, out_png, label=LABEL, when="Previous Year", bands=True, letters=True
     rho, pval = spearmanr(soi, burn)
     ptxt = "p < 0.001" if pval < 0.001 else f"p = {pval:.3f}"
     rho_txt = f"Spearman ρ = {rho:.2f}" + ("" if talk else f"\n({ptxt})")    # talk: no p-value
-    a3.text(0.03, 0.04, rho_txt.replace("-", "−"),
-            transform=a3.transAxes, ha="left", va="bottom", fontsize=9.5,
-            color=INK_SECONDARY, zorder=6,
-            bbox=dict(facecolor=SURFACE, edgecolor="none", pad=2.0))
+    if notes:
+        a3.text(0.03, 0.04, rho_txt.replace("-", "−"),
+                transform=a3.transAxes, ha="left", va="bottom", fontsize=9.5,
+                color=INK_SECONDARY, zorder=6,
+                bbox=dict(facecolor=SURFACE, edgecolor="none", pad=2.0))
     order = np.argsort([c != LINE for c in colors], kind="stable")
     a3.scatter(soi[order], burn[order], s=46, color=colors[order],
                edgecolor=SURFACE, linewidth=0.8, zorder=4)
@@ -191,7 +192,8 @@ def plot(t, out_png, label=LABEL, when="Previous Year", bands=True, letters=True
         Line2D([], [], marker="o", linestyle="", color=LOW, markersize=7,
                label=f"Bottom {N_EXTREME} Fire Years")]
         + ([Line2D([], [], color=INK_SECONDARY, linestyle=":", linewidth=1.1,
-                   label="Forecast Years (Index Only)")] if len(fc) and not talk else []),
+                   label="Forecast Years (Index Only)")]
+           if len(fc) and scatter_fc != set() and not talk else []),
         loc="upper left" if rho > 0 else "upper right", frameon=talk, fontsize=9,
         labelcolor=INK_SECONDARY,
         **(dict(facecolor=SURFACE, edgecolor="none", framealpha=1.0) if talk else {}))
@@ -210,6 +212,10 @@ def plot(t, out_png, label=LABEL, when="Previous Year", bands=True, letters=True
     if letters and not talk:
         for ax, s in ((a1, "A"), (a2, "B"), (a3, "C")):
             _letter(ax, s)
+    elif letters:    # talk: A = the two timelines, B = the scatter
+        for ax, s, x in ((a1, "A", -0.16), (a3, "B", -0.20)):
+            ax.text(x, 1.0, s, transform=ax.transAxes, ha="right", va="top", fontsize=16,
+                    fontweight="bold", color=INK_PRIMARY)
     fig.align_ylabels([a1, a2])
     if talk:
         talk_scale(fig)
@@ -232,12 +238,14 @@ def main():
     ap.add_argument("--from_csv", default=None)
     ap.add_argument("--out_png", default="out/figures/fig_soi_burn.png")
     ap.add_argument("--no_bands", action="store_true", help="no top/bottom-year shading in A/B")
+    ap.add_argument("--no_notes", action="store_true",
+                    help="leave out the correlation and \"No Burn Data Yet\" text (put them in the caption)")
     ap.add_argument("--scatter_forecast_years", default=None,
-                    help="forecast years to mark in C, e.g. 2027 (default: all)")
+                    help="forecast years to mark in C, e.g. 2027 (default: all; '' = none)")
     ap.add_argument("--poster", action="store_true",
                     help="poster version: scatter only, sized for the poster slot -> *_poster.png")
     ap.add_argument("--talk", action="store_true",
-                    help="presentation version (bigger text, no letters) -> *_talk.png")
+                    help="presentation version (bigger text, letters A/B) -> *_talk.png")
     a = ap.parse_args()
     if a.from_csv:
         t = pd.read_csv(a.from_csv, index_col="year")
@@ -257,7 +265,7 @@ def main():
     scatter_fc = (None if a.scatter_forecast_years is None
                   else {int(y) for y in a.scatter_forecast_years.split(",") if y})
     plot(t, a.out_png, a.label, bands=not a.no_bands, talk=a.talk or a.poster,
-         scatter_fc=scatter_fc, poster=a.poster)
+         scatter_fc=scatter_fc, poster=a.poster, notes=not a.no_notes)
 
 
 if __name__ == "__main__":

@@ -24,12 +24,12 @@ ZONES = {
         desc="Weather-driven &\nreal-time detection",
     ),
     "medium": dict(
-        x=(MONTH, YEAR), y=(0.5 * KM, 50.0 * KM), color=C_MEDIUM, highlight=True,
+        x=(MONTH, 2 * YEAR), y=(0.5 * KM, 50.0 * KM), color=C_MEDIUM, highlight=True,
         title="Medium-term\nstrategic",
         desc="Climate & human\nactivity patterns",
     ),
     "long": dict(
-        x=(2 * YEAR, 9000.0), y=(10.0 * KM, 130.0 * KM), color=C_LONG,
+        x=(3 * YEAR, 9000.0), y=(10.0 * KM, 130.0 * KM), color=C_LONG,
         title="Long-term\noutlooks",
         desc="Climate-driven\nrisk assessment",
     ),
@@ -44,14 +44,16 @@ POINTS = [
          x=4.0, y=7.0 * KM, dx=0, dy=-30, ha="center", va="top", leader=True),
     dict(zone="medium", label="This study", star=True,
          x=YEAR, y=0.5 * KM, dx=-12, dy=13, ha="right", va="center"),
-    dict(zone="medium", label="Seasonal fire\npotential",
-         x=200.0, y=10.0 * KM, dx=0, dy=-30, ha="center", va="top", leader=True),
+    dict(zone="medium", label="Subseasonal to\nseasonal (S2S)",
+         x=60.0, y=10.0 * KM, dx=0, dy=-9, ha="center", va="top"),
+    dict(zone="medium", label="Seasonal to\ninterannual (S2I)",
+         x=370.0, y=10.0 * KM, dx=0, dy=-9, ha="center", va="top"),
     dict(zone="long", label="Climate fire\nprojections (CMIP)",
          x=4200.0, y=30.0 * KM, dx=0, dy=-9, ha="center", va="top"),
 ]
 
 XTICKS = [(DAY, "1 day"), (WEEK, "1 week"), (MONTH, "1 month"),
-          (SEASON, "1 season"), (YEAR, "1 year"), (DECADE, "decade")]
+          (SEASON, "1 season"), (YEAR, "1 year"), (2 * YEAR, "2 years"), (DECADE, "decade")]
 YTICKS = [(10.0, "10 m"), (100.0, "100 m"), (1.0 * KM, "1 km"),
           (10.0 * KM, "10 km"), (100.0 * KM, "100 km\n(~1°)")]
 
@@ -189,9 +191,9 @@ def plot(out_png):
     ax.minorticks_off()
     ax.tick_params(colors=INK_SECONDARY, length=0, labelsize=9.5)
 
-    ax.set_xlabel("Forecast / assessment horizon  → longer", color=INK_SECONDARY,
+    ax.set_xlabel("Forecast / Assessment Horizon  → Longer", color=INK_SECONDARY,
                   fontsize=11.5, labelpad=8)
-    ax.set_ylabel("Spatial resolution  → coarser", color=INK_SECONDARY,
+    ax.set_ylabel("Spatial Resolution  → Coarser", color=INK_SECONDARY,
                   fontsize=11.5, labelpad=8)
 
     for side in ("top", "right"):

@@ -10,20 +10,17 @@ import os
 
 import numpy as np
 
-from make_shapley_figure import ATTR_ROOT, BLOCK, CACHE, cached_groups, compute
+from make_shapley_figure import ATTR_ROOT, CACHE, OLD_BLOCK, cached_groups, compute, outline
 from style import (CALIBRATOR, DIFF_CMAP, GRID, INK_PRIMARY, INK_SECONDARY, OUTSIDE,
-                   RISK_CMAP, SHP, SURFACE, save_figure)
+                   RISK_CMAP, SHP, SURFACE, panel_box, save_figure, smooth_outline)
 
 
 def load_cache(years, attr_root, cache, calibrator, shp):
-    import geopandas as gpd
-    import rasterio as rio
     if os.path.exists(cache):
         data = dict(np.load(cache))
         missing = [y for y in years if f"blocks_{y}" not in data]
         if not missing:
-            with rio.open(os.path.join(attr_root, str(years[0]), "attr_shap.tif")) as s:
-                return data, gpd.read_file(shp).to_crs(s.crs)
+            return data, outline(shp)
         print(f"[shapley_maps] cache lacks {missing}; rebuilding")
     data, gdf = compute(years, attr_root, calibrator, shp)
     np.savez_compressed(cache, **data)
@@ -43,7 +40,8 @@ def plot_year(data, gdf, year, risk_vmax, shap_vmax, out_png, groups=None, talk=
     a, c, e, f = (data["transform"][i] for i in (0, 2, 4, 5))
     blocks = data[f"blocks_{year}"]
     h, w = blocks.shape[1:]
-    extent = [c, c + w * BLOCK * a, f + h * BLOCK * e, f]
+    block = int(data.get("block", OLD_BLOCK))
+    extent = [c, c + w * block * a, f + h * block * e, f]
     minx, miny, maxx, maxy = gdf.total_bounds
     diff_cmap = LinearSegmentedColormap.from_list("diff", DIFF_CMAP)
     diff_norm = TwoSlopeNorm(0, -shap_vmax, shap_vmax)
@@ -81,8 +79,7 @@ def plot_year(data, gdf, year, risk_vmax, shap_vmax, out_png, groups=None, talk=
         ax.set_yticks([])
         ax.set_xlabel("")
         ax.set_ylabel("")
-        for s in ax.spines.values():
-            s.set_color(GRID)
+        panel_box(ax)
         ax.text(0.0, 1.015, "ABCDEF"[k], transform=ax.transAxes, ha="left", va="bottom",
                 fontsize=13, fontweight="bold", color=INK_PRIMARY)
         ax.text(0.065, 1.015, label, transform=ax.transAxes, ha="left", va="bottom",
@@ -115,8 +112,7 @@ def _talk_map(ax, arr, cmap, norm, extent, gdf, title, kw):
     ax.set_yticks([])
     ax.set_xlabel("")
     ax.set_ylabel("")
-    for sp in ax.spines.values():
-        sp.set_visible(False)
+    panel_box(ax)
     ax.set_title(title, fontsize=17, color=INK_PRIMARY, pad=6)
     return im
 
@@ -135,6 +131,35 @@ def _shap_colorbar(fig, im, cax):
     return cb
 
 
+SIMPLE_PANELS = [("shapley_land_use_human", "Land Use / Human"), ("shapley_fire_history", "Fire History"),
+                 ("shapley_climate_weather", "Climate & Weather"), ("shapley_vegetation", "Vegetation Trends")]
+
+
+def plot_simple(data, gdf, year, shap_vmax, out_png):
+    """Paper 2x2: the four main driver groups (no risk map, no Terrain + Water), one colorbar."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
+    a, c, e, f = (data["transform"][i] for i in (0, 2, 4, 5))
+    blocks, block = data[f"blocks_{year}"], int(data.get("block", OLD_BLOCK))
+    h, w = blocks.shape[1:]
+    extent = [c, c + w * block * a, f + h * block * e, f]
+    keys = [g[0] for g in cached_groups(data)]
+    cmap = LinearSegmentedColormap.from_list("diff", DIFF_CMAP)
+    norm = TwoSlopeNorm(0, -shap_vmax, shap_vmax)
+    fig, axes = plt.subplots(2, 2, figsize=(11.0, 10.2), facecolor=SURFACE)
+    fig.subplots_adjust(left=0.02, right=0.98, top=0.95, bottom=0.14, hspace=0.12, wspace=0.04)
+    for ax, letter, (key, label) in zip(axes.flat, "ABCD", SIMPLE_PANELS):
+        im = _talk_map(ax, blocks[keys.index(key) + 1] * 100, cmap, norm, extent, gdf, "", {})
+        ax.text(0.0, 1.015, letter, transform=ax.transAxes, va="bottom", fontsize=18,
+                fontweight="bold", color=INK_PRIMARY)
+        ax.text(0.065, 1.015, label, transform=ax.transAxes, va="bottom", fontsize=16, color=INK_PRIMARY)
+    _shap_colorbar(fig, im, fig.add_axes([0.2, 0.095, 0.6, 0.022]))
+    save_figure(fig, out_png, "shapley_maps", tight=True)
+    plt.close(fig)
+
+
 def _plot_talk_row(panels, extent, gdf, out_png):
     """1x3: the three Shapley group maps side by side, one Shapley colorbar centred underneath."""
     import matplotlib
@@ -147,6 +172,9 @@ def _plot_talk_row(panels, extent, gdf, out_png):
     axes = [fig.add_subplot(gs[0, k]) for k in range(3)]
     ims = [_talk_map(ax, arr, cmap, norm, extent, gdf, label, {})
            for ax, (arr, label, cmap, norm) in zip(axes, panels)]
+    for ax, letter in zip(axes, "ABC"):
+        ax.text(0.97, 0.97, letter, transform=ax.transAxes, ha="right", va="top", fontsize=22,
+                fontweight="bold", color=INK_PRIMARY, zorder=4)
     # Equal-aspect maps don't fill their grid cell: hang the colorbar off the drawn map bottom.
     for ax in axes:
         ax.apply_aspect()
@@ -184,8 +212,7 @@ def _plot_talk(panels, extent, gdf, risk_vmax, out_png):
         ax.set_yticks([])
         ax.set_xlabel("")
         ax.set_ylabel("")
-        for sp in ax.spines.values():
-            sp.set_visible(False)
+        panel_box(ax)
         ax.set_title("Fire Probability" if norm is None else label, fontsize=17,
                      color=INK_PRIMARY, pad=6)
 
@@ -224,6 +251,8 @@ def main():
     ap.add_argument("--cache", default=CACHE, help="block-mean cache; one per attr_root")
     ap.add_argument("--calibrator", default=CALIBRATOR)
     ap.add_argument("--shp", default=SHP)
+    ap.add_argument("--smooth_outline", action="store_true",
+                    help="draw the region outline smoothed (for the biogeographic limit)")
     ap.add_argument("--out_dir", default="out/figures")
     ap.add_argument("--out_prefix", default="fig_shapley_maps", help="writes <prefix>_<year>.png")
     ap.add_argument("--groups", nargs="+", default=None,
@@ -233,9 +262,13 @@ def main():
                     help="2x2 presentation layout (needs exactly 3 --groups) -> <prefix>_<year>_talk.png")
     ap.add_argument("--talk_layout", choices=["2x2", "row"], default="2x2",
                     help="--talk: row = the 3 groups side by side, no risk map -> <prefix>_<year>_row_talk.png")
+    ap.add_argument("--simple", action="store_true",
+                    help="paper 2x2 of the four main groups only -> <prefix>_<year>_simple.png")
     a = ap.parse_args()
 
     data, gdf = load_cache(a.years, a.attr_root, a.cache, a.calibrator, a.shp)
+    if a.smooth_outline:
+        gdf = smooth_outline(gdf)
     cached = [int(y) for y in data["years"]]
     stack = np.stack([data[f"blocks_{y}"] for y in cached])
     risk_vmax = a.risk_vmax or float(np.nanpercentile(stack[:, 0] * 100, 98))
@@ -243,6 +276,9 @@ def main():
     print(f"[shapley_maps] shared scales over {cached}: risk 0-{risk_vmax:.1f}%, "
           f"Shapley +/-{shap_vmax:.1f} pp")
     for y in a.years:
+        if a.simple:
+            plot_simple(data, gdf, y, shap_vmax, os.path.join(a.out_dir, f"{a.out_prefix}_{y}_simple.png"))
+            continue
         row = a.talk and a.talk_layout == "row"
         name = f"{a.out_prefix}_{y}{'_row' if row else ''}{'_talk' if a.talk else ''}.png"
         plot_year(data, gdf, y, risk_vmax, shap_vmax, os.path.join(a.out_dir, name),
