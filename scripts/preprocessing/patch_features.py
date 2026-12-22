@@ -170,6 +170,8 @@ def _init_worker(table_path, index_path):
     _WORKER["index"] = meta["index"]
     _WORKER["features"] = meta["features"]
     _WORKER["kinds"] = meta["kinds"]
+    # {name: float list}: the same values for every record (e.g. a year's climate indices)
+    _WORKER["constants"] = meta.get("constants", {})
 
 
 def patch_shard(job):
@@ -177,10 +179,11 @@ def patch_shard(job):
     src, dst, dry_run, allow_missing = job
     table, index = _WORKER["table"], _WORKER["index"]
     features, kinds = _WORKER["features"], _WORKER["kinds"]
+    constants = _WORKER["constants"]
     stats = {"shard": os.path.basename(src), "records": 0, "missing": 0,
              "rows": [],
-             "changed": {name: 0 for name in features},
-             "added": {name: 0 for name in features}}
+             "changed": {name: 0 for name in [*features, *constants]},
+             "added": {name: 0 for name in [*features, *constants]}}
 
     writer = None
     if not dry_run:
@@ -218,6 +221,9 @@ def patch_shard(job):
                                           new):
                         stats["changed"][name] += 1
                     _set_values(feats[name], kind, new)
+                for name, values in constants.items():
+                    stats["changed" if name in feats else "added"][name] += 1
+                    _set_values(feats[name], "float_list", np.asarray(values))
             if writer is not None:
                 writer.write(example.SerializeToString())
     finally:
@@ -258,7 +264,7 @@ def _write_text(path, text):
         f.write(text)
 
 
-def write_schema(src_dir, dst_dir, added, kinds, width, dry_run):
+def write_schema(src_dir, dst_dir, added, kinds, width, dry_run, constants=()):
     """Copy the schema sidecars to dst_dir, declaring the added bands (data_loader parses from them)."""
     src_schema = os.path.join(src_dir, "schema.pbtxt")
     dst_schema = os.path.join(dst_dir, "schema.pbtxt")
@@ -283,11 +289,11 @@ def write_schema(src_dir, dst_dir, added, kinds, width, dry_run):
                 continue
             feature = schema.feature.add()
             feature.name = name
-            feature.type = (schema_pb2.FeatureType.INT if _is_int(kinds[name])
+            feature.type = (schema_pb2.FeatureType.INT if _is_int(kinds.get(name))
                             else schema_pb2.FeatureType.FLOAT)
             feature.presence.min_fraction = 1.0
             feature.presence.min_count = 1
-            feature.shape.dim.add().size = width
+            feature.shape.dim.add().size = len(constants[name]) if name in constants else width
         _write_text(dst_schema, text_format.MessageToString(schema))
     print(f"  wrote {dst_schema}{note}")
 
@@ -302,7 +308,7 @@ def write_schema(src_dir, dst_dir, added, kinds, width, dry_run):
         meta = json.load(f)
     for name in added:
         meta.setdefault("features", {}).setdefault(
-            name, "int64" if _is_int(kinds[name]) else "float")
+            name, "int64" if _is_int(kinds.get(name)) else "float")
     with tf.io.gfile.GFile(dst_json, "w") as f:
         json.dump(meta, f, indent=2)
 
@@ -385,9 +391,15 @@ def write_stats(src_dir, dst_dir, rows, table, meta, n_records, dry_run):
     by_name = {f.path.step[0]: f for f in dataset.features if f.path.step}
 
     rows = np.sort(np.asarray(rows))
-    for i, name in enumerate(meta["features"]):
-        new = feature_stats_proto(name, table[rows, i], meta["kinds"][name],
-                                  n_records, meta["width"], n_buckets)
+    constants = meta.get("constants", {})
+    for i, name in enumerate([*meta["features"], *constants]):
+        if name in constants:
+            values = np.tile(constants[name], (n_records, 1))
+            new = feature_stats_proto(name, values, "float_list", n_records,
+                                      values.shape[1], n_buckets)
+        else:
+            new = feature_stats_proto(name, table[rows, i], meta["kinds"][name],
+                                      n_records, meta["width"], n_buckets)
         old = by_name.get(name)
         if old is None:
             dataset.features.add().CopyFrom(new)
@@ -474,7 +486,7 @@ def write_sidecars(args, dirs, jobs, results, table_path, meta):
         print(f"\n{out_dir}")
         if not args.skip_schema:
             write_schema(src_dir, out_dir, added, meta["kinds"], meta["width"],
-                         args.dry_run)
+                         args.dry_run, meta.get("constants", {}))
         if args.skip_stats:
             continue
         d = per_dir[out_dir]

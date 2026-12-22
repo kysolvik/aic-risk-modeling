@@ -9,9 +9,8 @@ import json
 
 import numpy as np
 import tensorflow as tf
+from google.protobuf import text_format
 from tensorflow_metadata.proto.v0 import statistics_pb2
-
-from aic_risk_modeling.train import data_norm
 
 ROBUST_DIVISOR = 1.349  # 2 * 0.6745; matches std_dev for normal data
 
@@ -22,6 +21,12 @@ def _quantile_buckets(num_stats):
             continue
         return [(b.low_value, b.high_value, b.sample_count) for b in hist.buckets]
     return []
+
+
+def _load_stats(path):
+    """Same as train.data_norm.load_stats_from_text, without importing the training package (torch)."""
+    with tf.io.gfile.GFile(path) as f:
+        return text_format.Parse(f.read(), statistics_pb2.DatasetFeatureStatisticsList())
 
 
 class QuantilePool:
@@ -111,7 +116,7 @@ def pool_stats(data_dirs, stats_filename='stats.pbtxt'):
     pools = {}
     for d in data_dirs:
         path = d.rstrip('/') + '/' + stats_filename
-        stats_list = data_norm.load_stats_from_text(path)
+        stats_list = _load_stats(path)
         n_feats = 0
         for dataset in stats_list.datasets:
             for feature in dataset.features:

@@ -19,6 +19,15 @@ SSTOI_COLUMNS = ['YR', 'MON', 'nino12', 'nino12_anom', 'nino3', 'nino3_anom',
 SSTOI_INDICES = {'nino34': 'nino34_anom', 'nino4': 'nino4_anom'}
 
 
+# PSL yearly tables (one row per year). The .csv copies on the same server stopped updating.
+PSL_TABLES = {
+    'mei': 'https://psl.noaa.gov/enso/mei/data/meiv2.data',
+    'tna': 'https://psl.noaa.gov/data/correlation/tna.data',
+    # ERSST v6; differs from 'oni' (v5, up to 0.23 since 2002), so never mix the two in one dataset.
+    'oni_v6': 'https://psl.noaa.gov/data/correlation/oni.data',
+}
+
+
 def _fetch_text(url):
     with urllib.request.urlopen(url, timeout=60) as resp:
         return resp.read().decode('ascii', errors='replace')
@@ -59,6 +68,17 @@ def _parse_cpc_sstoi(text, index_name):
     return pd.DataFrame({'Date': dates, 'metric': df[SSTOI_INDICES[index_name]].astype(float)})
 
 
+def _parse_psl_table(text):
+    """PSL .data format: 'first last' year line, a row of 12 months per year, then the missing value."""
+    lines = text.splitlines()
+    first, last = (int(v) for v in lines[0].split())
+    rows = [line.split() for line in lines[1:last - first + 2]]
+    if [r[0] for r in rows] != [str(y) for y in range(first, last + 1)] or any(len(r) != 13 for r in rows):
+        raise ValueError(f'PSL table: expected 12 months for every year {first}-{last}')
+    return pd.DataFrame([(pd.Timestamp(int(r[0]), m, 1), float(r[m])) for r in rows for m in range(1, 13)],
+                        columns=['Date', 'metric'])
+
+
 def download_clim_indices(
         index_name: str,
         year_start: int,
@@ -73,8 +93,9 @@ def download_clim_indices(
             interpolation.
 
     Args:
-    index_name: one of 'amo', 'soi', 'oni', 'mei', 'tna' (PSL/NCEI), or the
+    index_name: one of 'amo', 'soi', 'oni', 'oni_v6', 'mei', 'tna' (PSL/NCEI), or the
         CPC sources 'soi_cpc', 'nino34', 'nino4' (see CPC_SOI_URL, CPC_SSTOI_URL).
+        'oni' is the ERSST v5 csv, frozen at 2026-07; 'oni_v6' is current (see PSL_TABLES).
     year_start: First year to download (but samples are monthly)
     year_end: Last year for download (but samples are monthly)
     last_month: Last month of year_end to return (default: the full year)
@@ -83,8 +104,7 @@ def download_clim_indices(
         'amo':'https://www.ncei.noaa.gov/pub/data/cmb/ersst/v5/index/ersst.v5.amo.dat',
         'soi':'https://psl.noaa.gov/data/timeseries/month/data/soi.long.csv',
         'oni':'https://psl.noaa.gov/data/correlation/oni.csv',
-        'mei': 'https://psl.noaa.gov/data/correlation/meiv2.csv',
-        'tna': 'https://psl.noaa.gov/data/correlation/tna.csv',
+        **PSL_TABLES,
         'soi_cpc': CPC_SOI_URL,
         'nino34': CPC_SSTOI_URL,
         'nino4': CPC_SSTOI_URL,
@@ -99,6 +119,8 @@ def download_clim_indices(
         df = _parse_cpc_soi(_fetch_text(download_url))
     elif index_name in SSTOI_INDICES:
         df = _parse_cpc_sstoi(_fetch_text(download_url), index_name)
+    elif index_name in PSL_TABLES:
+        df = _parse_psl_table(_fetch_text(download_url))
     elif index_name == 'amo':
         df = pd.read_csv(download_url, skiprows=1, sep=r'\s+')
         df['Date'] = df['Year'].astype(str) + '-' + df['month'].astype(str) + '-01'

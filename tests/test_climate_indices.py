@@ -193,3 +193,30 @@ def test_cpc_sstoi_picks_the_anomaly_column_of_each_region():
         n4 = ci.download_clim_indices("nino4", 2026, 2026, last_month=2)
     assert list(n34["metric"]) == [0.08, -0.20]
     assert list(n4["metric"]) == [-0.21, -0.11]
+
+
+PSL = """  2024         2026
+ 2024     0.10    0.20    0.30    0.40    0.50    0.60    0.70    0.80    0.90    1.00    1.10    1.20
+ 2025    -0.10   -0.20   -0.30 -999.00   -0.50   -0.60   -0.70   -0.80   -0.90   -1.00   -1.10   -1.20
+ 2026     2.10    2.20 -999.00 -999.00 -999.00 -999.00 -999.00 -999.00 -999.00 -999.00 -999.00 -999.00
+  -999.00
+  Some index
+"""
+
+
+@pytest.mark.parametrize("name", ["mei", "tna", "oni_v6"])
+def test_psl_table_calendar_gap_and_open_end(name, monkeypatch):
+    monkeypatch.setattr(ci, "_fetch_text", lambda url: PSL)
+    out = ci.download_clim_indices(name, 2024, 2025)["metric"]
+    assert len(out) == 24 and out["2024-12-01"] == 1.2 and out["2025-01-01"] == -0.1
+    assert -0.5 < out["2025-04-01"] < -0.3
+    assert ci.download_clim_indices(name, 2025, 2026, last_month=2)["metric"].iloc[-1] == 2.2
+    with pytest.raises(ValueError, match="could not be interpolated"):
+        ci.download_clim_indices(name, 2025, 2026, last_month=6)
+
+
+def test_psl_table_with_a_missing_year_is_refused(monkeypatch):
+    broken = "\n".join(l for l in PSL.splitlines() if not l.startswith(" 2025"))
+    monkeypatch.setattr(ci, "_fetch_text", lambda url: broken)
+    with pytest.raises(ValueError, match="every year"):
+        ci.download_clim_indices("mei", 2024, 2025)
