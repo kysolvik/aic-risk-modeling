@@ -8,7 +8,7 @@ import os
 import sys
 
 from aic_risk_modeling.eval.year_offset import (  # noqa: F401
-    BOTH, CLIM, PREV_BANDS, SOI, TARGETS, build_offsets, evaluate, fit_final, jackknife_r,
+    BOTH, NMME_BASE, CLIM, PREV_BANDS, SOI, TARGETS, build_offsets, evaluate, fit_final, jackknife_r,
     load_panel, load_target_panel, run_checks)
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -47,8 +47,11 @@ def main():
                    help="chip weighting of the year effect")
     p.add_argument("--emit_through", type=int, default=None,
                    help="target panel: emit predict-only years up to this")
-    p.add_argument("--form", default="soi_prev", choices=["soi_prev", "nino4_cut"],
-                   help="nino4_cut = operational Oct 31 form (target panel)")
+    p.add_argument("--form", default="soi_prev", choices=["soi_prev", "nino4_cut", "nmme_nino4"],
+                   help="target panel only: nino4_cut = operational Oct 31 form, nmme_nino4 = "
+                        "six-model January forecast of Jan-Mar Nino 4")
+    p.add_argument("--nmme_csv", default="out/target_panel/nmme_jan_nino4_jfm.csv",
+                   help="nmme_nino4: model, year, sst (K)")
     a = p.parse_args()
 
     if a.check:
@@ -59,14 +62,14 @@ def main():
 
     cut = a.form != "soi_prev"
     if cut and a.panel_kind != "target":
-        sys.exit("--form nino4_cut needs --panel_kind target")
+        sys.exit(f"--form {a.form} needs --panel_kind target")
     terms = CLIM if cut else BOTH
     lo, hi = (int(v) for v in a.fit_years.split("-"))
     fit_years = list(range(lo, hi + 1))
     if a.panel_kind == "target":
         panel = a.panel if a.panel != PANEL else TARGET_PANEL
         d = load_target_panel(panel, target=a.target, space=a.space, emit_through=a.emit_through,
-                              form=a.form)
+                              form=a.form, nmme_csv=a.nmme_csv)
         val = d[d.year.between(lo, hi)] if cut else d[d.year <= hi]
     else:
         if a.emit_through is not None:
@@ -91,7 +94,8 @@ def main():
     jack = jackknife_r(fwd)
     offsets, level = build_offsets(d, beta, terms=terms, center_years=center_years)
     if cut:
-        term_names, coeffs = ["nino4_jas_y1"], {"b0": float(beta[0]), "b_clim": float(beta[1])}
+        term_names = ["nmme_nino4_jfm" if a.form == "nmme_nino4" else "nino4_jas_y1"]
+        coeffs = {"b0": float(beta[0]), "b_clim": float(beta[1])}
     else:
         term_names = ["soi_y1ond", "log_basin_prev_burn"]
         coeffs = {"b0": float(beta[0]), "b_soi": float(beta[1]), "b_prev": float(beta[2])}
@@ -130,6 +134,9 @@ def main():
     if cut:
         doc["version"] = doc["version"].replace("gamma_long", "gamma_cut")
         doc["fit"].update(form=a.form, prev_burn=None)
+    if a.form == "nmme_nino4":
+        doc["version"] = doc["version"].replace("gamma_cut", "gamma_nmme")
+        doc["fit"].update(nmme_csv=a.nmme_csv, nmme_base=list(NMME_BASE))
     print(json.dumps(doc["coeffs"], indent=2))
     print(f"forward-chained r_year={fwd['r_year']:.3f} "
           f"(jackknife {jack[0]:.3f}..{jack[1]:.3f}, {jack[2]} carries it)  "

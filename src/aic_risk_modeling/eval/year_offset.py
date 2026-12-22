@@ -6,6 +6,9 @@ or, for the operational Oct 31 issue (form="nino4_cut", target panel only),
 
     gamma(t) = b0 + b_clim * z(Nino 4_{Jul-Sep, Y-1})
 
+or, for the January issue (form="nmme_nino4", target panel only), the same single term with the
+six-model NMME forecast of Nino 4_{Jan-Mar, Y} from the January start.
+
 Emitted mean-centered over the fit years, so gamma is independent of pos_weight."""
 
 import numpy as np
@@ -22,6 +25,7 @@ SOI_COL = "md_soi_y1ond"
 # Operational climate term: (CPC index, panel column from build_target_panel.py --cutoff_terms)
 CUT_CLIMATE = {"nino4_cut": ("nino4", "md_nino4_cut")}
 CUT_MONTHS = 3
+NMME_BASE = (1991, 2012)  # each model's own mean, before any network training year
 CHIP_PIXELS = 128 * 128
 
 
@@ -59,15 +63,19 @@ def load_panel(path, target="bd", prev_burn="union_sum", space="log1p"):
     return d
 
 
-def load_target_panel(path, target="bd", space="logit", emit_through=None, form="soi_prev"):
+def load_target_panel(path, target="bd", space="logit", emit_through=None, form="soi_prev",
+                      nmme_csv=None):
     """load_panel for the long targets-only panel; prev-burn is the chip's lagged MCD64 count.
 
     emit_through adds predict-only years to d.attrs["per_year"]; they never enter a fit.
-    form="nino4_cut" gives the single climate regressor zclim instead of zsoi/zprev."""
+    form="nino4_cut" gives the single climate regressor zclim instead of zsoi/zprev;
+    form="nmme_nino4" does the same from nmme_csv (columns model, year, sst)."""
     if space != "logit":
         raise ValueError("the target panel only supports space='logit'")
     if form in CUT_CLIMATE:
         return _load_cut_panel(path, target, emit_through, form)
+    if form == "nmme_nino4":
+        return _load_nmme_panel(path, target, emit_through, nmme_csv)
     if form != "soi_prev":
         raise ValueError(f"unknown form {form!r}")
     raw = pd.read_parquet(path)
@@ -127,6 +135,32 @@ def _load_cut_panel(path, target, emit_through, form):
             raise ValueError(f"CPC {index} disagrees with the panel -- calendar misaligned")
         for y in range(last + 1, emit_through + 1):
             per_year.loc[y] = {"clim": window_mean(y)}
+    per_year["zclim"] = (per_year.clim - per_year.clim.mean()) / per_year.clim.std()
+    d["zclim"] = d.year.map(per_year.zclim)
+    d.attrs["per_year"] = per_year.rename_axis("year").reset_index()
+    return d
+
+
+def nmme_anomaly(csv):
+    """Multi-model mean forecast anomaly by year (K); every model must cover every year."""
+    sst = pd.read_csv(csv).pivot(index="year", columns="model", values="sst")
+    if sst.isna().any().any():
+        raise ValueError(f"{csv}: a model is missing a year")
+    return (sst - sst.loc[NMME_BASE[0]:NMME_BASE[1]].mean()).mean(axis=1)
+
+
+def _load_nmme_panel(path, target, emit_through, csv):
+    clim = nmme_anomaly(csv)
+    tcol = f"burn_{target}"
+    d = pd.read_parquet(path).dropna(subset=[tcol]).copy()
+    p = (d[tcol] + 0.5) / (CHIP_PIXELS + 1.0)
+    d["y"] = np.log(p / (1.0 - p))
+    d["burn_w"] = d[tcol].astype(float)
+    first, last = int(d.year.min()), max(int(d.year.max()), emit_through or 0)
+    missing = sorted(set(range(first, last + 1)) - set(clim.index))
+    if missing:
+        raise ValueError(f"{csv} has no forecast for {missing}")
+    per_year = pd.DataFrame({"clim": clim.loc[first:last]})
     per_year["zclim"] = (per_year.clim - per_year.clim.mean()) / per_year.clim.std()
     d["zclim"] = d.year.map(per_year.zclim)
     d.attrs["per_year"] = per_year.rename_axis("year").reset_index()
