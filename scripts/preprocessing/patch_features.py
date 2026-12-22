@@ -444,8 +444,9 @@ def plan_jobs(args, features):
 
 def run_jobs(jobs, table_path, index_path, workers):
     if workers > 1:
-        with mp.Pool(workers, initializer=_init_worker,
-                     initargs=(table_path, index_path)) as pool:
+        # spawn: a forked TensorFlow can hang once the parent has used it
+        with mp.get_context("spawn").Pool(workers, initializer=_init_worker,
+                                          initargs=(table_path, index_path)) as pool:
             return pool.map(patch_shard, jobs)
     _init_worker(table_path, index_path)
     return [patch_shard(job) for job in jobs]

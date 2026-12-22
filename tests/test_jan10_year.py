@@ -41,13 +41,27 @@ def _records(names, seed, order, xy=True):
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     monkeypatch.setattr(b, "climate_constants", lambda y: {n: list(np.arange(120) / 100) for n in b.INDICES})
-    monthly = [f"im_{v}_monthly_{-k}" for v in ("NDVI", "EVI") for k in range(1, 13)]
-    paper = _records([*b.OPERATIONAL, "im_NDVI_-1", "im_EVI_-1", *monthly, "im_viirs_snpp_0"], 0, IDS)
+    monthly = [b.TEMPERATURE] + [f"im_{v}_monthly_{-k}" for v in ("NDVI", "EVI") for k in range(1, 13)]
+    nights = [f"im_{v}_-2" for v in ("maximum", "median_masked", "cf_cvg")]
+    paper = _records([*b.OPERATIONAL, *nights, *monthly, "im_viirs_snpp_0"], 0, IDS)
+    operational = _records([*b.OPERATIONAL, "im_NDVI_-1"], 1, IDS[::-1])
+    for p, o in zip(paper, operational[::-1]):    # the same calendar years, as in the real exports
+        p.update({old: o[new] for new, old in b.SAME.items()})
+        p["im_Population_Density"] = o["im_Population_Density"] * 0.98
+        for v in ("NDVI", "EVI"):
+            year = [p[f"im_{v}_monthly_{-k}"] for k in range(1, 13)]
+            for month in year:
+                month += 10 * p["im_forest_-9"]    # a spatial pattern the months share
+            p[f"im_{v}_-1"] = np.mean(year, 0)
     paper[0]["im_NDVI_monthly_-5"][:] = 0    # a month with no data
+    paper[0]["im_NDVI_monthly_-6"][:] = np.nan
+    for r, old in ((operational[-1], "im_water_-2"), (paper[0], "im_water_-5")):    # outside the source's coverage
+        r[old] = np.where(np.arange(WIDTH) < 2, np.nan, r[old]).astype("f4")
     data = {
         "paper/allpreds_2020": paper,
-        "operational/allpreds_2020": _records([*b.OPERATIONAL, "im_NDVI_-1"], 1, IDS[::-1]),
-        "static": _records([f"im_lossfrac_{k:02d}" for k in range(1, 26)], 2, sorted(IDS)),
+        "operational/allpreds_2020": operational,
+        "static": [{n: v * 0.9 if n.startswith("im_loss") else v for n, v in r.items()}
+                   for r in _records([f"im_lossfrac_{k:02d}" for k in range(1, 26)], 2, sorted(IDS))],
         "nmme/allpreds_2020": _records(b.NMME, 3, IDS, xy=False),
         "eco": [{"md_id": np.array([i]), "im_ecoregion": np.full(WIDTH, i)} for i in IDS],
     }
@@ -93,14 +107,17 @@ def test_every_band_comes_from_its_source(world):
         paper = data["paper/allpreds_2020"][i]
         for band in b.OPERATIONAL:
             np.testing.assert_array_equal(g[band], data["operational/allpreds_2020"][i][band], band)
-        np.testing.assert_array_equal(g["im_lossfrac_-1"], data["static"][i]["im_lossfrac_19"])
+        for k in range(1, 12):    # true years: -1 is 2019, -11 is 2009
+            np.testing.assert_array_equal(g[f"im_lossfrac_{-k}"], data["static"][i][f"im_lossfrac_{20 - k:02d}"])
         np.testing.assert_array_equal(g["im_nmme_temp_anom_9"], data["nmme/allpreds_2020"][i]["im_nmme_temp_anom_9"])
         assert (g["im_ecoregion"] == i).all() and len(g["md_oni_v6"]) == 120
         months = [paper[f"im_NDVI_monthly_{-k}"] for k in range(12, 1, -1)]
         if i == IDS[0]:
-            months.pop(12 - 5)    # the empty month does not pull the mean down
+            months = months[:6] + months[8:]    # the empty months (-6, -5) do not pull the mean down
         np.testing.assert_allclose(g["im_NDVI_-1"], np.mean(months, 0), rtol=1e-5)
-        for same in ("im_viirs_snpp_0", "im_NDVI_monthly_-1", "md_x"):
+        changed = {*(c for cols in b.source_columns(YEAR).values() for c in cols), *b.INDICES}
+        assert set(g) == set(paper) | changed
+        for same in set(paper) - changed:
             np.testing.assert_array_equal(g[same], paper[same], same)
     schema = text_format.Parse((out / "schema.pbtxt").read_text(), schema_pb2.Schema())
     sizes = {f.name: (f.type, f.shape.dim[0].size) for f in schema.feature}
@@ -113,16 +130,27 @@ def test_every_band_comes_from_its_source(world):
         run()
 
 
-@pytest.mark.parametrize("problem", ["missing chip", "moved chip", "fraction over 1"])
+@pytest.mark.parametrize("problem", ["missing chip", "moved chip", "fraction over 1",
+                                     "wrong year", "flipped pixels", "swapped classes", "masked loss"])
 def test_bad_source_stops_before_writing(world, problem):
     root, data, run = world
+    if problem == "masked loss":    # the bug: a pixel with any loss reads 1
+        _write(root / "static", [{n: np.ceil(v) if n.startswith("im_loss") else v for n, v in r.items()}
+                                 for r in data["static"].values()])
     records = [dict(r) for r in data["operational/allpreds_2020"].values()]
     if problem == "missing chip":
         records = records[:-1]
     elif problem == "moved chip":
         records[0]["md_x"] = records[0]["md_x"] + 463
-    else:
+    elif problem == "fraction over 1":
         records[0]["im_forest_-3"] = records[0]["im_forest_-3"] + 1
+    elif problem != "masked loss":
+        for r in records:
+            old = dict(r)
+            for k in range(1, 10 if problem == "wrong year" else 11):
+                r[f"im_forest_{-k}"] = {"wrong year": old[f"im_forest_{-k - 1}"] if k < 10 else None,
+                                        "flipped pixels": old[f"im_forest_{-k}"][::-1],
+                                        "swapped classes": old[f"im_pasture_{-k}"]}[problem]
     _write(root / "operational/allpreds_2020", records)
     with pytest.raises(ValueError):
         run()

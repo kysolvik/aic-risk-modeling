@@ -5,11 +5,11 @@ Replaces, with what is published by about January 10 of Y:
     MapBiomas im_<class>_-10..-1 (newest Y-4), nightlights im_*_-1 (Y-2) and im_Population_Density (Y-3),
     from the operational data; im_NDVI_-1 / im_EVI_-1 with the mean of the Jan-Nov monthly bands.
 Adds:
-    im_ecoregion, im_nmme_*, im_lossfrac_-1 (share of the pixel deforested in Y-1, Hansen), and
+    im_ecoregion, im_nmme_*, im_lossfrac_-11..-1 (share of the pixel deforested in that year, Hansen), and
     md_soi_cpc / md_oni_v6 (120 months ending Dec Y-1; md_soi and md_oni come from files that ended).
 The rest of the cutoffs are config keys: date_cutoffs, the lag1 / lag2 transforms, NDVI timesteps -12..-2.
 Sources are never modified. Then pool the training stats with pool_stats_pbtxt.py.
-Scratch: about 15 GB per year in --work_dir (not /tmp), removed at the end.
+Scratch: about 16 GB per year in --work_dir (not /tmp), removed at the end.
 Usage: build_jan10_year.py --year 2013 --work_dir ~/jan10_work [--workers 8] [--dry_run]"""
 
 import argparse
@@ -30,12 +30,22 @@ LULC = ["forest", "pasture", "ag", "urban", "mining", "water"]
 LULC_BANDS = [f"im_{c}_{-k}" for c in LULC for k in range(10, 0, -1)]
 OPERATIONAL = LULC_BANDS + ["im_maximum_-1", "im_median_masked_-1", "im_cf_cvg_-1", "im_Population_Density"]
 NMME = [f"im_nmme_{v}_anom_{k}" for v in ("rain", "temp") for k in range(1, 10)]
-LOSS = "im_lossfrac_-1"
-FRACTIONS = {*LULC_BANDS, LOSS}
+LOSS = [f"im_lossfrac_{-k}" for k in range(11, 0, -1)]    # 10 years whether the newest used is Y-1 or Y-2
+FRACTIONS = {*LULC_BANDS, *LOSS}
 INT_BANDS = {"im_ecoregion"}
 DATA = "gs://aic-amazon/data"
 INDICES = {"md_soi_cpc": "soi_cpc", "md_oni_v6": "oni_v6"}
 N_INDEX_MONTHS = 120
+
+
+# New band -> the paper band that should hold the same thing, and how closely (checked on every chip).
+# "same" bands show the same calendar year from the other export: a wrong slot, class, chip or pixel
+# order cannot pass. "similar" ones differ by a year or two or by sensor.
+SAME = {**{f"im_{c}_{-k}": f"im_{c}_{-k - 3}" for c in LULC for k in range(1, 8)},
+        **{f"im_{v}_-1": f"im_{v}_-2" for v in ("maximum", "median_masked", "cf_cvg")}}
+SIMILAR = {b: b for b in ("im_NDVI_-1", "im_EVI_-1", "im_Population_Density")}
+MAX_DIFFERENT, MIN_CORRELATION, MAX_FULLY_LOST = 0.01, 0.8, 0.1
+TEMPERATURE = "im_Temperature_Air_2m_Mean_24h_monthly_-1"    # 0 K marks missing AgERA5 pixels
 
 
 def source_columns(year):
@@ -43,7 +53,7 @@ def source_columns(year):
     jan_nov = range(12, 1, -1)    # monthly bands: _-12 is January of Y-1, _-1 is December
     return {
         "operational": {b: [b] for b in OPERATIONAL},
-        "static": {LOSS: [f"im_lossfrac_{year - 1 - 2000:02d}"]},
+        "static": {b: [f"im_lossfrac_{year + int(b.rsplit('_', 1)[1]) - 2000:02d}"] for b in LOSS},
         "paper": {f"im_{v}_-1": [f"im_{v}_monthly_{-k}" for k in jan_nov] for v in ("NDVI", "EVI")},
         "nmme": {b: [b] for b in NMME},
         "ecoregion": {"im_ecoregion": ["im_ecoregion"]},
@@ -51,9 +61,9 @@ def source_columns(year):
 
 
 def mean_valid(stack):
-    """Mean over axis 0 of the nonzero values (0 is the export's fill for a month with no data)."""
-    n = (stack != 0).sum(0)
-    return np.where(n > 0, stack.sum(0) / np.maximum(n, 1), 0)
+    """Mean over axis 0, skipping months with no data (0 is the export's fill; NaN is possible too)."""
+    ok = np.isfinite(stack) & (stack != 0)
+    return np.where(ok, stack, 0).sum(0) / np.maximum(ok.sum(0), 1)
 
 
 def climate_constants(year):
@@ -76,14 +86,25 @@ def read_ids(shards):
     return sorted(ids)
 
 
+def compare(new, old):
+    """Sums that add up over chips: pixels, pixels that differ, and the moments for a correlation.
+    Missing in both counts as equal, missing in one as different."""
+    a, b = new.astype("f8"), old.astype("f8")
+    lost_a, lost_b = ~np.isfinite(a), ~np.isfinite(b)
+    a, b = np.where(lost_a | lost_b, 0, a), np.where(lost_a | lost_b, 0, b)
+    differ = (np.abs(a - b) > 0.02 * np.maximum(1, np.abs(b))) | (lost_a != lost_b)
+    return np.array([a.size, differ.sum(), a.sum(), b.sum(), (a * a).sum(), (b * b).sum(), (a * b).sum()])
+
+
 def fill_shard(job):
-    """Write one source shard's bands into the table -> [(md_id, md_x, md_y)]."""
-    table_path, index_path, shard, columns = job
+    """Write one source shard's bands into the table -> ([(md_id, md_x, md_y)], {band: compare() sums})."""
+    table_path, index_path, shard, columns, against = job
     with open(index_path) as f:
         meta = json.load(f)
     table = np.memmap(table_path, dtype=np.float32, mode="r+", shape=tuple(meta["shape"]))
     column = {b: i for i, b in enumerate(meta["features"])}
-    wanted = sorted({b for bands in columns.values() for b in bands})
+    extra = {*against.values(), TEMPERATURE} if against else set()
+    wanted = sorted({b for bands in columns.values() for b in bands} | extra)
     first = pf._first_example(shard).features.feature
     absent = [b for b in wanted if b not in first]
     if absent:
@@ -95,7 +116,9 @@ def fill_shard(job):
     if has_xy:
         spec.update({k: tf.io.FixedLenFeature([1], tf.float32) for k in ("md_x", "md_y")})
 
-    seen = []
+    seen, sums, missing, loss = [], {b: np.zeros(7) for b in against}, {}, np.zeros((len(LOSS), 3))
+    if against:
+        sums[TEMPERATURE] = np.zeros(7)
     for rec in tf.data.TFRecordDataset([shard], compression_type="GZIP"):
         ex = {k: v.numpy() for k, v in tf.io.parse_single_example(rec, spec).items()}
         md_id = int(ex["md_id"][0])
@@ -104,14 +127,50 @@ def fill_shard(job):
         row = meta["index"][str(md_id)]
         for band, sources in columns.items():
             v = ex[sources[0]] if len(sources) == 1 else mean_valid(np.stack([ex[s] for s in sources]))
-            if not np.isfinite(v).all():
-                raise ValueError(f"{shard}: {band} of chip {md_id} has missing values")
-            if band in FRACTIONS and not (v.min() >= 0 and v.max() <= 1 + 1e-4):
-                raise ValueError(f"{shard}: {band} of chip {md_id} spans {v.min()} to {v.max()}, not 0 to 1")
+            have = v[np.isfinite(v)]    # missing pixels are allowed (training fills in the mean) but reported
+            missing[band] = missing.get(band, 0) + v.size - have.size
+            if band in FRACTIONS and have.size and not (have.min() >= 0 and have.max() <= 1 + 1e-4):
+                raise ValueError(f"{shard}: {band} of chip {md_id} spans {have.min()} to {have.max()}, not 0 to 1")
+            if band in LOSS:
+                loss[LOSS.index(band)] += (have > 0).sum(), (have > 0.99).sum(), have.sum()
             table[row, column[band]] = v
+        for band, old in against.items():
+            sums[band] += compare(table[row, column[band]], ex[old])
+        if against:
+            sums[TEMPERATURE][:2] += meta["width"], (ex[TEMPERATURE] == 0).sum()
         seen.append((md_id, *(float(ex[k][0]) if has_xy else None for k in ("md_x", "md_y"))))
     table.flush()
-    return seen
+    return seen, {**sums, **{f"missing {b}": np.array([n]) for b, n in missing.items() if n},
+                  **({"loss": loss} if LOSS[0] in columns else {})}
+
+
+def check_agreement(sums, n_pixels):
+    """Print how the new bands compare with the paper data; stop if any is not what it should be."""
+    bad = []
+    sums = dict(sums)
+    print("deforested share of the area | share of deforested pixels that are fully lost:")
+    for band, (lost, full, total) in zip(LOSS, sums.pop("loss")):
+        wrong = full > MAX_FULLY_LOST * lost    # the October masking bug: 1 wherever all the loss fell in one year
+        print(f"  {band:16s} {total / n_pixels:.2%} | {full / max(lost, 1):.1%}{'   <-- WRONG' if wrong else ''}")
+        if wrong:
+            bad.append(band)
+    missing = {b: sums.pop(b)[0] / n_pixels for b in list(sums) if b.startswith("missing ")}
+    print("pixels with no value:", ", ".join(f"{b[8:]} {v:.2%}" for b, v in missing.items()) or "none")
+    print("against the paper data (share of pixels that differ | correlation):")
+    for band, (n, differ, a, b, aa, bb, ab) in sums.items():
+        if band == TEMPERATURE:
+            print(f"  AgERA5 pixels with no data (0 K, copied as they are): {differ / n:.2%}")
+            continue
+        spread = np.sqrt(max(aa / n - (a / n) ** 2, 0) * max(bb / n - (b / n) ** 2, 0))
+        r = (ab / n - a * b / n ** 2) / spread if spread > 0 else float(differ == 0)
+        ok = differ / n <= MAX_DIFFERENT if band in SAME else r >= MIN_CORRELATION
+        stop = not ok and band != "im_Population_Density"    # LandScan changes method between years
+        old = SAME.get(band) or SIMILAR[band]
+        print(f"  {band:24s} vs paper {old:24s} {differ / n:7.2%} | {r:.4f}{'' if ok else '   <-- WRONG' if stop else '   <-- low'}")
+        if stop:
+            bad.append(band)
+    if bad:
+        raise ValueError(f"{len(bad)} bands are not what they should be: {', '.join(bad[:8])}")
 
 
 def check_coverage(ids, seen):
@@ -182,17 +241,23 @@ def main(argv=None):
         with open(index_path, "w") as f:
             json.dump(meta, f)
 
-        jobs = [(s, (table_path, index_path, shard, columns[s])) for s in columns for shard in shards[s]]
-        seen = {s: [] for s in columns}
-        if a.workers > 1:
-            with mp.get_context("spawn").Pool(a.workers) as pool:
-                filled = pool.map(fill_shard, [j for _, j in jobs], chunksize=1)
-        else:
-            filled = [fill_shard(j) for _, j in jobs]
-        for (source, _), rows in zip(jobs, filled):
-            seen[source] += rows
-        check_coverage(ids, seen)
+        # The paper data goes last: its bands are compared with what the others filled in.
+        seen, sums = {s: [] for s in columns}, {}
+        for group in ([s for s in columns if s != "paper"], ["paper"]):
+            jobs = [(s, (table_path, index_path, shard, columns[s], {**SAME, **SIMILAR} if s == "paper" else {}))
+                    for s in group for shard in shards[s]]
+            if a.workers > 1:
+                with mp.get_context("spawn").Pool(a.workers) as pool:
+                    filled = pool.map(fill_shard, [j for _, j in jobs], chunksize=1)
+            else:
+                filled = [fill_shard(j) for _, j in jobs]
+            for (source, _), (rows, part) in zip(jobs, filled):
+                seen[source] += rows
+                for band, v in part.items():
+                    sums[band] = sums.get(band, 0) + v
+            check_coverage(ids, {s: r for s, r in seen.items() if r or s in group})
         print(f"every source holds the same {len(ids)} chips", flush=True)
+        check_agreement(sums, len(ids) * width)
 
         args = argparse.Namespace(data_dirs=[dirs["paper"]], output_root=a.output_root, dry_run=a.dry_run,
                                   tfrecord_pattern="*.tfrecord.gz", limit_shards=None, allow_missing=False,
