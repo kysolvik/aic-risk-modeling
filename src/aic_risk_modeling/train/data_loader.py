@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 import logging
 import math
@@ -167,6 +168,43 @@ def dataset_from_dir(
     ds = ds.batch(batch_size)
     ds = ds.prefetch(tf.data.AUTOTUNE)
     return ds
+
+def make_date_cutoff_fn(cutoffs):
+    """tf.data map fn for BATCHED raw feature dicts: zero day-of-year bands after a calendar date.
+
+    cutoffs maps a past-year band to "MM-DD", e.g. {"im_BurnDate_-1": "11-30"}; the `_<lag>` suffix
+    says which year its dates belong to (md_year + lag), so leap years get the right day number.
+    A yearly band holds each pixel's LAST date, so a pixel that also burned before the cutoff is lost."""
+    rules = []
+    for name, month_day in cutoffs.items():
+        month, day = (int(v) for v in month_day.split("-"))
+        lag = int(name.rsplit("_", 1)[1])
+        if lag >= 0:
+            raise ValueError(f"date_cutoffs: {name!r} is not a past-year band (the label must stay whole)")
+        rules.append((name, lag, datetime.date(2001, month, day).timetuple().tm_yday, month > 2))
+
+    @tf.autograph.experimental.do_not_convert
+    def cut(features):
+        features = dict(features)
+        target = tf.cast(tf.round(tf.cast(features["md_year"], tf.float64)), tf.int64)
+        for name, lag, last_day, after_feb in rules:
+            x = features[name]
+            year = tf.reshape(target, [-1] + [1] * (x.shape.rank - 1)) + lag
+            leap = (year % 4 == 0) & ((year % 100 != 0) | (year % 400 == 0))
+            limit = tf.cast(last_day + tf.cast(leap & after_feb, tf.int64), x.dtype)
+            features[name] = tf.where(x > limit, tf.zeros_like(x), x)
+        return features
+
+    return cut
+
+
+def apply_date_cutoffs(dataset, config):
+    """Apply config["date_cutoffs"] (see make_date_cutoff_fn); must run BEFORE normalization."""
+    cutoffs = config.get("date_cutoffs")
+    if not cutoffs:
+        return dataset
+    return dataset.map(make_date_cutoff_fn(cutoffs), num_parallel_calls=tf.data.AUTOTUNE)
+
 
 def _stack_time_series(features, input_keys, years):
     grouped_tensors = []

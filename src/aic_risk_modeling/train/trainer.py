@@ -119,6 +119,8 @@ def build_all_models(inputs_config):
     all_models = []
     for input_key, input_dict in inputs_config.items():
         model_type = input_dict['model_type']
+        if model_type == 'class_embedding' and input_dict.get('normalize'):
+            raise ValueError(f"{input_key}: class ids must not be normalized; set normalize to false")
         n_timesteps = len(input_dict['timesteps'])
         n_features = len(input_dict['feature_names'])
         if n_timesteps > 0 and input_dict.get('stack_timesteps'):
@@ -308,6 +310,10 @@ def run(config):
                 config['batch_size'])
         label_mask_key = region_mask.MASK_KEY
         print(f"Region mask {region_path}: labels outside it are ignored", flush=True)
+
+    training_ds = data_loader.apply_date_cutoffs(training_ds, config)
+    if has_val:
+        validation_ds = data_loader.apply_date_cutoffs(validation_ds, config)
 
     # Explicit stats file if given, else the first data dir's stats.pbtxt.
     stats_path = config.get(

@@ -72,6 +72,7 @@ def build_dataset(config, data_dir, stats_path, tfrecord_pattern, batch_size, se
     ds = train.build_merged_dataset([data_dir], tfrecord_pattern, batch_size=batch_size,
                                     shuffle=False, seed=seed)
     ds = ds.map(set_raw_x_y)
+    ds = train.data_loader.apply_date_cutoffs(ds, config)
     norm_func = train.create_normalizer(
         stats_path, train.get_normalize_list(config),
         robust_features=train.get_robust_normalize_list(config))

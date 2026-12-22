@@ -150,6 +150,27 @@ class PixelMLP(nn.Module):
         return self.net(x)
 
 
+class ClassEmbedding(nn.Module):
+    """One integer class band -> learned vector per class: (B, H, W, 1) ids -> (B, H, W, dim)."""
+
+    def __init__(self, input_shape, input_name=None, num_classes=None, dim=8):
+        super().__init__()
+        if input_shape[-1] != 1 or not num_classes:
+            raise ValueError(f"class_embedding needs one band and num_classes, got {input_shape}, {num_classes}")
+        self.input_name = input_name
+        self.num_classes = num_classes
+        self.out_channels = dim
+        self.table = nn.Embedding(num_classes, dim)
+        nn.init.trunc_normal_(self.table.weight, std=0.02)
+
+    def forward(self, x):
+        ids = torch.round(x.float()).long()
+        if bool(((ids < 0) | (ids >= self.num_classes) | (x != ids)).any()):
+            raise ValueError(f"{self.input_name}: expected class ids 0-{self.num_classes - 1}, got values "
+                             f"{x.min().item():.3f} to {x.max().item():.3f} (was the band normalized?)")
+        return self.table(ids[..., 0])
+
+
 class CoordFourierForFusion(nn.Module):
     """Per-tile coordinates -> random Fourier features + MLP, broadcast over the tile."""
 
@@ -415,6 +436,10 @@ def get_pixel_mlp(input_shape, input_name=None, hidden=(128, 64), out_channels=3
                   dropout=0.3):
     return PixelMLP(input_shape, input_name, hidden=hidden,
                     out_channels=out_channels, dropout=dropout)
+
+
+def get_class_embedding(input_shape, input_name=None, num_classes=None, dim=8):
+    return ClassEmbedding(input_shape, input_name, num_classes=num_classes, dim=dim)
 
 
 def get_pixel_lstm(input_shape, input_name=None, hidden=32):

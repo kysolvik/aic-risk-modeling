@@ -18,11 +18,17 @@ def lag1(tensor):
     return tf.concat([tensor[..., :1], tensor[..., :-1]], axis=-1)
 
 
+def lag2(tensor):
+    """lag1 twice: the newest value kept is two months before the last (e.g. October for md_tna)."""
+    return lag1(lag1(tensor))
+
+
 transform_registry = {
     "gt0": gt0,
     "gt0_bool": gt0_bool,
     "lag1": lag1,
+    "lag2": lag2,
 }
 
 # Value-preserving transforms: these features are still z-scored, other transformed ones aren't.
-NORMALIZE_THROUGH_TRANSFORMS = {"lag1"}
+NORMALIZE_THROUGH_TRANSFORMS = {"lag1", "lag2"}

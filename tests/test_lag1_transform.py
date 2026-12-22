@@ -39,3 +39,9 @@ def test_lag1_via_apply_transforms():
     out = apply_transforms(ex, {"md_oni": "lag1"}, [])
     assert np.array_equal(out["md_oni"].numpy(), [[0.5, 0.5, 1.0, 1.5]])
     assert np.array_equal(out["md_soi"].numpy(), [[1., 2., 3., 4.]]), "other features untouched"
+
+
+def test_lag2_shifts_two_months_and_is_still_normalized():
+    x = tf.constant([[1., 2., 3., 4., 5.]])
+    assert np.array_equal(transforms.lag2(x).numpy(), [[1., 1., 1., 2., 3.]])
+    assert "lag2" in transforms.NORMALIZE_THROUGH_TRANSFORMS
